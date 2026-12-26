@@ -678,12 +678,23 @@ func putShufflingRef*(dag: ChainDAGRef, shufflingRef: ShufflingRef) =
     # has the same dependent root, and would be found in its place
     return
 
+  if shufflingRef.epoch == dag.cfg.IZAR_FORK_EPOCH:
+    # The upgrade draws the attesting set from the state after the last block
+    # before it, so branches with the same dependent root can have different
+    # shufflings. `findShufflingRef` takes this epoch from `EpochRef`
+    return
+
   dag.shufflingRefs.put shufflingRef
 
 func findShufflingRef*(
     dag: ChainDAGRef, bid: BlockId, epoch: Epoch): Opt[ShufflingRef] =
   ## Lookup a shuffling in the cache, returning `none` if it's not present - see
   ## `getShufflingRef` for a version that creates a new instance if it's missing
+  if epoch == dag.cfg.IZAR_FORK_EPOCH:
+    # `EpochKey` has the last block before the upgrade, see `putShufflingRef`
+    let key = ? dag.epochKey(bid, epoch)
+    return ok (? dag.epochRefs.findIt(it.key == key)).shufflingRef
+
   let
     dependent_slot = epoch.attester_dependent_slot()
     dependent_bsi = ? dag.atSlot(bid, dependent_slot)
@@ -2055,11 +2066,13 @@ proc getShufflingRef*(
   if shufflingRef.isSome:
     return shufflingRef
 
-  # Use existing states to quickly compute the shuffling
-  shufflingRef = dag.computeShufflingRefFromMemory(blck, epoch)
-  if shufflingRef.isSome:
-    dag.putShufflingRef(shufflingRef.get)
-    return shufflingRef
+  # Use existing states to quickly compute the shuffling, except that of the
+  # Izar upgrade: a state's dependent root doesn't identify it
+  if epoch != dag.cfg.IZAR_FORK_EPOCH:
+    shufflingRef = dag.computeShufflingRefFromMemory(blck, epoch)
+    if shufflingRef.isSome:
+      dag.putShufflingRef(shufflingRef.get)
+      return shufflingRef
 
   # Last resort, this can take several seconds as this may replay states
   let epochRef = dag.getEpochRef(blck, epoch, preFinalized).valueOr:
@@ -3247,9 +3260,11 @@ template withLookaheadState(
       when consensusFork >= ConsensusFork.Fulu:
         let stateEpoch {.inject.} = forkyState.data.get_current_epoch()
         # The Izar upgrade draws the lookahead and the PTCs anew: a state before
-        # it does not hold those of the epochs after it
+        # it does not hold those of the epochs after it. Those of its own epoch
+        # depend on the last block before it, which `dependent_root` is not
         if (consensusFork >= ConsensusFork.Izar or
               dag.cfg.consensusForkAtEpoch(epoch) < ConsensusFork.Izar) and
+            epoch != dag.cfg.IZAR_FORK_EPOCH and
             epoch >= stateEpoch and epoch <= stateEpoch + MIN_SEED_LOOKAHEAD and
             forkyState.get_proposer_dependent_root(epoch) == dependent_root:
           body

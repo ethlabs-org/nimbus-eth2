@@ -2756,8 +2756,9 @@ suite "Izar fork shuffling":
       cache = StateCache()
       info = ForkedEpochInfo()
 
-    proc initHezeDag(registered: bool): ChainDAGRef =
-      let genState = initGenesisState(hezeCfg, SLOTS_PER_EPOCH)
+    proc initHezeDag(
+        registered: bool, validators = SLOTS_PER_EPOCH): ChainDAGRef =
+      let genState = initGenesisState(hezeCfg, validators)
       template data: untyped = genState[].hezeData.data
       # Tell the payload of genesis, that no block extends, from no payload
       data.latest_execution_payload_bid.block_hash.data[0] = 1
@@ -2816,6 +2817,86 @@ suite "Izar fork shuffling":
       # The keys follow the head until the fork, as if this one had finalized
       # another registration
       dag.pqValidatorKeys[proposer.get().int].reset()
+
+  test "The first Izar epoch has the shuffling of the last block before it":
+    # The upgrade draws the attesting set from the state after the last Heze
+    # block. A slashing in any block of the epoch before the upgrade changes the
+    # set, but not the dependent root of the first Izar epoch.
+    const slashed = 40'u64
+    for (slashingSlot, lastSlot, sibling) in [
+        (Slot(2), Slot(2), false),            # In the last block
+        (Slot(2), Slot(2), true),             # That replaces the head
+        (Slot(2), Slot(5), false),            # With blocks after it
+        (izarSlot - 1, izarSlot - 1, false)]: # In the last slot
+      let
+        # Two for each slot: the upgrade needs one that is not slashed
+        dag = initHezeDag(registered = true, 2 * SLOTS_PER_EPOCH)
+        genesisState = assignClone(dag.headState)
+      dag.addHead()
+      # The shuffling is known before the slashing, e.g., for duties
+      check dag.getShufflingRef(dag.head, izarEpoch, false).isSome()
+
+      func header(fill: byte): SignedBeaconBlockHeader =
+        var message = BeaconBlockHeader(slot: Slot(1), proposer_index: slashed)
+        message.parent_root.data[0] = fill
+        SignedBeaconBlockHeader(
+          message: message,
+          signature: get_block_signature(
+            forkAtEpoch(hezeCfg, GENESIS_EPOCH),
+            genesisState[].genesis_validators_root, message.slot,
+            hash_tree_root(message), MockPrivKeys[slashed]).toValidatorSig())
+
+      let state =
+        if sibling: genesisState else: assignClone(dag.headState)
+      for slot in slashingSlot .. lastSlot:
+        var changes: BeaconBlockValidatorChanges
+        if slot == slashingSlot:
+          changes.proposer_slashings.add ProposerSlashing(
+            signed_header_1: header(1), signed_header_2: header(2))
+        cache = StateCache()
+        process_slots(hezeCfg, state[], slot, cache, info, {}).expect("slot")
+        let
+          b = addTestEngineBlock(
+            hezeCfg, ConsensusFork.Heze, state[].hezeData, cache,
+            validator_changes = changes, should_extend_payload = false)
+          added = dag.addHeadBlock(
+            verifier, b.blck, OnBlockAdded[ConsensusFork.Heze](nil))
+        check added.isOk()
+        dag.updateHead(added[], quarantine, [])
+
+      # The state transition across the upgrade, without any shared cache
+      cache = StateCache()
+      process_slots(
+        hezeCfg, state[], izarSlot, cache, info, {}).expect("upgrade")
+      let expected = get_shuffled_active_validator_indices(
+        state[].izarData.data, izarEpoch)
+      check:
+        slashed.ValidatorIndex notin expected
+        # For votes
+        dag.getShufflingRef(dag.head, izarEpoch, false).get()[]
+          .shuffled_active_validator_indices == expected
+
+      # For duties
+      let
+        proposers =
+          dag.getEpochProposers(dag.head, izarEpoch, false).get().proposers
+        ptcs = dag.getEpochPtcs(dag.head, izarEpoch, false).get().ptcs
+      for i in 0'u64 ..< SLOTS_PER_EPOCH:
+        check:
+          proposers[i].get().uint64 ==
+            state[].izarData.data.proposer_lookahead.item(i)
+          ptcs[i].mapIt(it.uint64) ==
+            state[].izarData.data.ptc_window.item(SLOTS_PER_EPOCH + i)
+              .toSeq().mapIt(it.uint64)
+
+      # For blocks: the state transition starts from this cache
+      cache = StateCache()
+      dag.loadStateCache(cache, dag.head.bid, izarEpoch)
+      check:
+        cache.shuffled_active_validator_indices
+          .getOrDefault(izarEpoch) == expected
+        cache.shufflings.getOrDefault(izarEpoch)[]
+          .shuffled_active_validator_indices == expected
 
   test "A head that no validator registered on has no Izar state":
     let dag = initHezeDag(registered = false)
