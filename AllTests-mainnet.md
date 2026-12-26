@@ -1381,6 +1381,14 @@ AllTests-mainnet
 + Same index, different validators                                                           OK
 + States with validators of another branch are not loaded                                    OK
 ```
+## Validators that differ between branches at Heze
+```diff
++ Blocks, side branch first                                                                  OK
++ Blocks, side branch last                                                                   OK
++ Gloas finalized after the Heze fork                                                        OK
++ Only between a fork and its finalization                                                   OK
++ Same index, different validators                                                           OK
+```
 ## Zero signature sanity checks
 ```diff
 + SSZ serialization roundtrip of SignedBeaconBlockHeader                                     OK

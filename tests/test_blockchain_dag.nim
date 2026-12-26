@@ -3191,3 +3191,177 @@ suite "Validators that differ between branches":
           tmpState[], canonicalHead.get.bid.atSlot(), false, cache, {})
         tmpState[].gloasData.data.validators.item(numValidators).pubkey == keyB
         hash_tree_root(tmpState[].gloasData.data) == tmpState[].gloasData.root
+
+suite "Validators that differ between branches at Heze":
+  # A queued deposit for a new key with BLS withdrawal credentials becomes a
+  # validator when it's processed before Heze, and nothing after that
+  setup:
+    const numValidators = 64
+    let
+      rng = HmacDrbgContext.new()
+      cfg = block:
+        var cfg = genesisTestRuntimeConfig(ConsensusFork.Gloas)
+        cfg.HEZE_FORK_EPOCH = Epoch(2)
+        cfg
+      genesis = initGenesisState(cfg, numValidators)
+      idle = toSeq(0'u64 ..< numValidators.uint64).filterIt(
+        it notin genesis[].gloasData.data.proposer_lookahead.data)[0]
+      # Index `numValidators` on the side branch, skipped on the canonical one
+      keyA = MockPubKeys[ValidatorIndex(numValidators)]
+      # Index `numValidators` on the canonical branch, the next on the side one
+      keyB = MockPubKeys[ValidatorIndex(numValidators + 1)]
+
+    proc pendingDeposit(index: int, prefix: byte): PendingDeposit =
+      var data = DepositData(
+        pubkey: MockPubKeys[ValidatorIndex(index)],
+        amount: MAX_EFFECTIVE_BALANCE.Gwei)
+      data.withdrawal_credentials.data[0] = prefix
+      data.signature = get_deposit_signature(
+        cfg.GENESIS_FORK_VERSION, data, MockPrivKeys[ValidatorIndex(index)]
+      ).toValidatorSig()
+      PendingDeposit(
+        pubkey: data.pubkey,
+        withdrawal_credentials: data.withdrawal_credentials,
+        amount: data.amount, signature: data.signature, slot: GENESIS_SLOT)
+
+    block:
+      # The top-up holds up the deposits behind it until after the fork, unless
+      # its validator is on the way out
+      template state: untyped = genesis[].gloasData
+      check:
+        state.data.pending_deposits.add PendingDeposit(
+          pubkey: state.data.validators.item(idle).pubkey,
+          withdrawal_credentials:
+            state.data.validators.item(idle).withdrawal_credentials,
+          amount: 300.Gwei * 1_000_000_000, slot: GENESIS_SLOT)
+        state.data.pending_deposits.add pendingDeposit(
+          numValidators, BLS_WITHDRAWAL_PREFIX)
+        state.data.pending_deposits.add pendingDeposit(
+          numValidators + 1, ETH1_ADDRESS_WITHDRAWAL_PREFIX)
+      state.root = hash_tree_root(state.data)
+
+    proc addBlocks(
+        state: var ForkedHashedBeaconState, epoch: Epoch,
+        blocks: var seq[ForkedSignedBeaconBlock],
+        changes = BeaconBlockValidatorChanges()) =
+      ## Two blocks at the start of `epoch`
+      var
+        cache: StateCache
+        info = ForkedEpochInfo()
+      if state.slot < epoch.start_slot:
+        process_slots(
+          cfg, state, epoch.start_slot, cache, info, {}).expect("epoch")
+      blocks.add addTestBlock(
+        state, cache, validator_changes = changes, cfg = cfg,
+        should_extend_payload = false)
+      blocks.add addTestBlock(
+        state, cache, cfg = cfg, should_extend_payload = false)
+
+    var sideBlocks, canonicalBlocks: seq[ForkedSignedBeaconBlock]
+    let
+      side = assignClone(genesis[])
+      canonical = assignClone(genesis[])
+    # Side branch: the validator of the top-up is slashed in the first block
+    side[].addBlocks(Epoch(0), sideBlocks, BeaconBlockValidatorChanges(
+      attester_slashings: @[makeAttesterSlashing(side[], [idle], Slot(0))]))
+    side[].addBlocks(Epoch(1), sideBlocks)
+    canonical[].addBlocks(Epoch(2), canonicalBlocks)
+    canonical[].addBlocks(Epoch(3), canonicalBlocks)
+
+    template sideState: untyped = side[].gloasData
+    template canonicalState: untyped = canonical[].hezeData
+
+    let db = BeaconChainDB.new("", cfg, inMemory = true)
+    var
+      taskpool = Taskpool.new()
+      verifier = BatchVerifier.init(rng, taskpool)
+      quarantine = Quarantine.init(cfg)
+
+    proc openDag(db: BeaconChainDB): ChainDAGRef =
+      init(ChainDAGRef, cfg, db, newClone(ValidatorMonitor.init(cfg)), {})
+
+    proc addBlocks(
+        dag: ChainDAGRef, blocks: openArray[ForkedSignedBeaconBlock],
+        head: bool) =
+      for blck in blocks:
+        withBlck(blck):
+          let added = dag.addHeadBlock(
+            verifier, forkyBlck, OnBlockAdded[consensusFork](nil))
+          check added.isOk
+          if head and added.isOk:
+            dag.updateHead(added.get, quarantine, @[])
+
+  teardown:
+    taskpool.shutdown()
+    db.close()
+
+  test "Same index, different validators":
+    check:
+      sideState.data.validators.len == numValidators + 2
+      sideState.data.validators.item(numValidators).pubkey == keyA
+      sideState.data.validators.item(numValidators + 1).pubkey == keyB
+
+      canonicalState.data.validators.len == numValidators + 1
+      canonicalState.data.validators.item(numValidators).pubkey == keyB
+
+  test "Only between a fork and its finalization":
+    # Gloas is finalized, which ends what there was to do for it
+    check:
+      db.updateImmutableValidators(genesis[].gloasData.data, head = true) == 0
+      not db.validatorsDiffer
+    db.putState(sideState)
+    check not db.validatorsDiffer
+
+    # ...until there's a state of Heze
+    db.putState(canonicalState)
+    check:
+      db.validatorsDiffer
+      db.numFinalizedValidators == numValidators
+      db.immutableValidators[numValidators].pubkey.toPubKey() == keyA
+      db.updateImmutableValidators(canonicalState.data, head = true) == 1
+      db.immutableValidators[numValidators].pubkey.toPubKey() == keyB
+
+    let finalized = assignClone(canonical[])
+    finalized[].hezeData.data.finalized_checkpoint.epoch = cfg.HEZE_FORK_EPOCH
+    check:
+      db.updateImmutableValidators(
+        finalized[].hezeData.data, head = true) == 0
+      not db.validatorsDiffer
+      db.immutableValidators.len == numValidators + 1
+      # An older state doesn't start it again
+      db.sharedValidatorCount(canonicalState.data).isNone
+
+  test "Gloas finalized after the Heze fork":
+    var lateCfg = cfg
+    lateCfg.GLOAS_FORK_EPOCH = Epoch(1)
+    let
+      db = BeaconChainDB.new(db.db, lateCfg)
+      state = assignClone(canonical[])
+    template head: untyped = state[].hezeData.data
+    for (finalizedEpoch, differ) in [(0, true), (1, true), (2, false)]:
+      head.finalized_checkpoint.epoch = Epoch(finalizedEpoch)
+      discard db.updateImmutableValidators(head, head = true)
+      check db.validatorsDiffer == differ
+
+  for sideFirst in [true, false]:
+    test "Blocks, side branch " & (if sideFirst: "first" else: "last"):
+      ChainDAGRef.preInit(db, genesis[])
+      var dag = db.openDag()
+      if sideFirst:
+        dag.addBlocks(sideBlocks, head = false)
+      dag.addBlocks(canonicalBlocks[0 .. ^2], head = true)
+      if not sideFirst:
+        dag.addBlocks(sideBlocks, head = false)
+      check dag.validatorKey(
+        ValidatorIndex(numValidators)).get.toPubKey() == keyB
+
+      # A restart only has what made it to the database to go by
+      dag = BeaconChainDB.new(db.db, cfg).openDag()
+      check:
+        dag.head.root == canonicalBlocks[^2].root
+        dag.headState.hezeData.data.validators.item(
+          numValidators).pubkey == keyB
+        hash_tree_root(dag.headState.hezeData.data) ==
+          dag.headState.hezeData.root
+      dag.addBlocks(canonicalBlocks[^1 .. ^1], head = true)
+      check dag.head.root == canonicalBlocks[^1].root

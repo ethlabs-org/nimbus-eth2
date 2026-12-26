@@ -79,20 +79,18 @@ type
     backend: KvStoreRef # kvstore
     stateStore: KvStoreRef # state_no_validators
 
-  GloasValidators {.pure.} = enum
+  ForkValidators {.pure.} = enum
     ## Between the Gloas fork and its finalization, which validator an index
-    ## points to can depend on the branch. None of this has a use once Gloas is
-    ## finalized.
+    ## points to can depend on the branch, and again between the Heze fork and
+    ## its finalization. None of this has a use once Heze is finalized.
     BeforeFork
-      ## No state of that time has been seen
+      ## No state of that time has been seen for the next of these forks
     Differ
       ## One has: from here on, the states of before the fork can have
       ## validators of their own as well
     JustFinalized
       ## That time ended while this was running: there can still be states of
       ## it in memory
-    Finalized
-      ## It was over before this started
 
   BeaconChainDB* = ref object
     ## Database storing resolved blocks and states - resolved blocks are such
@@ -123,8 +121,10 @@ type
     immutableValidatorsDb*: DbSeq[ImmutableValidatorDataDb2]
     immutableValidators*: seq[ImmutableValidatorData2]
 
-    gloasForkEpoch: Epoch
-    gloasValidators: GloasValidators
+    hezeForkEpoch: Epoch
+    validatorsForkEpoch: Epoch
+      ## The first of Gloas and Heze that the head has not finalized
+    forkValidators: ForkValidators
     numFinalizedValidators*: int
       ## How many of `immutableValidators` every branch agrees on, which is
       ## only kept track of while `validatorsDiffer`
@@ -721,7 +721,8 @@ proc new*(T: type BeaconChainDB,
     genesisDeposits: genesisDepositsSeq,
     immutableValidatorsDb: immutableValidatorsDb,
     immutableValidators: loadImmutableValidators(immutableValidatorsDb),
-    gloasForkEpoch: cfg.GLOAS_FORK_EPOCH,
+    hezeForkEpoch: cfg.HEZE_FORK_EPOCH,
+    validatorsForkEpoch: cfg.GLOAS_FORK_EPOCH,
     checkpoint: proc() = db.checkpoint(),
     keyValues: keyValues,
     blocks: blocks,
@@ -1048,18 +1049,18 @@ proc delExecutionPayloadEnvelope*(db: BeaconChainDB, root: Eth2Digest): bool =
   db.envelopes.del(root.data).expectDb()
 
 func validatorsDiffer*(db: BeaconChainDB): bool =
-  db.gloasValidators == GloasValidators.Differ
+  db.forkValidators == ForkValidators.Differ
 
 func trackValidators(db: BeaconChainDB, state: ForkyBeaconState) =
-  db.gloasValidators = GloasValidators.Differ
+  db.forkValidators = ForkValidators.Differ
   db.numFinalizedValidators =
     max(db.numFinalizedValidators, finalizedValidatorCount(state))
 
 func sharedValidatorCount*(
     db: BeaconChainDB, state: ForkyBeaconState): Opt[int] =
-  if db.gloasValidators == GloasValidators.BeforeFork and
-      state.slot.epoch >= db.gloasForkEpoch and
-      state.finalized_checkpoint.epoch < db.gloasForkEpoch:
+  if not db.validatorsDiffer and
+      state.slot.epoch >= db.validatorsForkEpoch and
+      state.finalized_checkpoint.epoch < db.validatorsForkEpoch:
     db.trackValidators(state)
 
   if db.validatorsDiffer:
@@ -1070,10 +1071,10 @@ func sharedValidatorCount*(
 func resumeValidatorKeys*(db: BeaconChainDB, head: ForkyBeaconState) =
   ## Called with head state when starting from an existing database; keys follow
   ## head, which might be from a noncanonical branch.
-  if db.gloasValidators == GloasValidators.BeforeFork and
+  if db.forkValidators == ForkValidators.BeforeFork and
       db.immutableValidators.len > head.validators.len and
-      db.gloasForkEpoch != FAR_FUTURE_EPOCH and
-      head.finalized_checkpoint.epoch < db.gloasForkEpoch:
+      db.validatorsForkEpoch != FAR_FUTURE_EPOCH and
+      head.finalized_checkpoint.epoch < db.validatorsForkEpoch:
     db.trackValidators(head)
 
 proc updateImmutableValidators*(
@@ -1084,6 +1085,14 @@ proc updateImmutableValidators*(
   # Must be called before storing a state that references the new validators
   const afterCapella = typeof(state).kind >= ConsensusFork.Capella
   template validators: untyped = state.validators.asSeq
+  let forkFinalized =
+    head and state.finalized_checkpoint.epoch >= db.validatorsForkEpoch
+  if forkFinalized:
+    db.validatorsForkEpoch =
+      if state.finalized_checkpoint.epoch < db.hezeForkEpoch:
+        db.hezeForkEpoch
+      else:
+        FAR_FUTURE_EPOCH
   let
     numValidators = validators.len
     numShared = db.sharedValidatorCount(state)
@@ -1127,22 +1136,19 @@ proc updateImmutableValidators*(
         assign(db.immutableValidators[i].withdrawal_credentials, credentials)
       inc db.firstPostCapellaValidatorIndex
 
-  if head and state.finalized_checkpoint.epoch >= db.gloasForkEpoch and
-      db.gloasValidators in
-        {GloasValidators.BeforeFork, GloasValidators.Differ}:
-    if not db.validatorsDiffer:
-      db.gloasValidators = GloasValidators.Finalized
-    else:
-      # Remaining branches build on finalized validators, so remove excess from
-      # potential noncanonical branches.
-      db.gloasValidators = GloasValidators.JustFinalized
-      if db.immutableValidators.len > numValidators:
-        if not db.db.readOnly:
-          db.db.exec(
-            "DELETE FROM 'immutable_validators2' WHERE id > " &
-            $numValidators & ";").expectDb()
-          db.immutableValidatorsDb.recordCount = numValidators
-        db.immutableValidators.setLen(numValidators)
+  # When Heze came before the finalization of Gloas, they still differ
+  if forkFinalized and db.validatorsDiffer and
+      state.slot.epoch < db.validatorsForkEpoch:
+    # Remaining branches build on finalized validators, so remove excess from
+    # potential noncanonical branches.
+    db.forkValidators = ForkValidators.JustFinalized
+    if db.immutableValidators.len > numValidators:
+      if not db.db.readOnly:
+        db.db.exec(
+          "DELETE FROM 'immutable_validators2' WHERE id > " &
+          $numValidators & ";").expectDb()
+        db.immutableValidatorsDb.recordCount = numValidators
+      db.immutableValidators.setLen(numValidators)
 
   replaced
 
@@ -1429,7 +1435,7 @@ proc getStateOnlyMutableValidators(
     store: KvStoreRef, key: openArray[byte],
     output: var ForkyBeaconState,
     rollback: RollbackProc,
-    gloasValidators = GloasValidators.BeforeFork): bool =
+    forkValidators = ForkValidators.BeforeFork): bool =
   ## Load state into `output` - BeaconState is large so we want to avoid
   ## re-allocating it if possible
   ## Return `true` iff the entry was found in the database and `output` was
@@ -1442,12 +1448,12 @@ proc getStateOnlyMutableValidators(
   let
     # The validators that `output` already has can only be left alone when
     # they're the same on every branch - which those of a state that's been
-    # there since before Gloas was finalized needn't be either
+    # there since before the fork was finalized needn't be either
     prevNumShared =
-      case gloasValidators
-      of GloasValidators.Differ, GloasValidators.JustFinalized:
+      case forkValidators
+      of ForkValidators.Differ, ForkValidators.JustFinalized:
         finalizedValidatorCount(output)
-      of GloasValidators.BeforeFork, GloasValidators.Finalized:
+      of ForkValidators.BeforeFork:
         output.validators.len
     getResult =
       when consensusFork >= ConsensusFork.Bellatrix:
@@ -1459,7 +1465,7 @@ proc getStateOnlyMutableValidators(
   of GetResult.found:
     let numValidators = output.validators.len
     if immutableValidators.len < numValidators:
-      # Stored before Gloas finalized with validators that head didn't have;
+      # Stored before the fork finalized with validators that head didn't have;
       # their keys have been removed.
       debug "State has validators without keys, not using it",
         slot = output.slot, validators = numValidators,
@@ -1468,7 +1474,7 @@ proc getStateOnlyMutableValidators(
       return false
 
     let numShared =
-      if gloasValidators == GloasValidators.Differ:
+      if forkValidators == ForkValidators.Differ:
         finalizedValidatorCount(output)
       else:
         numValidators
@@ -1534,7 +1540,7 @@ proc getState*(
     db.statesNoVal[consensusFork] != nil and
     db.immutableValidators.getStateOnlyMutableValidators(
       db.statesNoVal[consensusFork], key.data, output, rollback,
-      db.gloasValidators)
+      db.forkValidators)
   when consensusFork < ConsensusFork.Altair:
     # During initial releases phase0, we stored states in a different table
     res = res or db.v0.getState(db.immutableValidators, key, output, rollback)
