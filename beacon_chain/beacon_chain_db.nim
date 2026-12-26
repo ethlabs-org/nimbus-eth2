@@ -1070,11 +1070,19 @@ func sharedValidatorCount*(
 
 func resumeValidatorKeys*(db: BeaconChainDB, head: ForkyBeaconState) =
   ## Called with head state when starting from an existing database; keys follow
-  ## head, which might be from a noncanonical branch.
+  ## head, which might be from a noncanonical branch. After the finalization of
+  ## the fork, a version that didn't keep track of this can have left keys of
+  ## another branch behind, which `updateImmutableValidators` then replaces.
+  func hasOtherKeys(): bool =
+    if db.immutableValidators.len > head.validators.len:
+      return true
+    for i in finalizedValidatorCount(head) ..< db.immutableValidators.len:
+      if db.immutableValidators[i].pubkey.toPubKey() !=
+          head.validators.item(i).pubkey:
+        return true
+    false
   if db.forkValidators == ForkValidators.BeforeFork and
-      db.immutableValidators.len > head.validators.len and
-      db.validatorsForkEpoch != FAR_FUTURE_EPOCH and
-      head.finalized_checkpoint.epoch < db.validatorsForkEpoch:
+      db.validatorsForkEpoch != FAR_FUTURE_EPOCH and hasOtherKeys():
     db.trackValidators(head)
 
 proc updateImmutableValidators*(

@@ -1383,6 +1383,7 @@ AllTests-mainnet
 ```
 ## Validators that differ between branches at Heze
 ```diff
++ A database with keys of another branch is repaired                                         OK
 + Blocks, side branch first                                                                  OK
 + Blocks, side branch last                                                                   OK
 + Gloas finalized after the Heze fork                                                        OK

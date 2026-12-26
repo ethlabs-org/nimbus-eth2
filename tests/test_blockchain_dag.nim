@@ -3365,3 +3365,31 @@ suite "Validators that differ between branches at Heze":
           dag.headState.hezeData.root
       dag.addBlocks(canonicalBlocks[^1 .. ^1], head = true)
       check dag.head.root == canonicalBlocks[^1].root
+
+  test "A database with keys of another branch is repaired":
+    ChainDAGRef.preInit(db, genesis[])
+    db.openDag().addBlocks(sideBlocks[0 .. ^2], head = true)
+
+    # What a version that has one list for all branches could leave behind
+    db.immutableValidatorsDb.put(
+      numValidators, db.immutableValidatorsDb.get(numValidators + 1))
+    db.immutableValidatorsDb.add db.immutableValidatorsDb.get(0)
+
+    let
+      db2 = BeaconChainDB.new(db.db, cfg)
+      dag = db2.openDag()
+    check:
+      not db2.validatorsDiffer
+      dag.head.root == sideBlocks[^2].root
+      hash_tree_root(dag.headState.gloasData.data) ==
+        dag.headState.gloasData.root
+      dag.validatorKey(ValidatorIndex(numValidators)).get.toPubKey() == keyA
+      dag.validatorKey(ValidatorIndex(numValidators + 1)).get.toPubKey() == keyB
+      dag.validatorKey(ValidatorIndex(numValidators + 2)).isNone
+    dag.addBlocks(sideBlocks[^1 .. ^1], head = true)
+
+    # The repair is in the database as well
+    let db3 = BeaconChainDB.new(db.db, cfg)
+    check:
+      db3.immutableValidators.len == numValidators + 2
+      db3.immutableValidators[numValidators].pubkey.toPubKey() == keyA

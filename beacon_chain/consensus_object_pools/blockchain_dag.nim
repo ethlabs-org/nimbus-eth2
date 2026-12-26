@@ -1227,7 +1227,20 @@ proc loadHead(
     # "ahead" of the head slot - this slot would be considered finalized
     slot = max(head.slot, (dag.tail.slot.epoch + 1).start_slot)
     foundHeadState = false
+    hasWrongKeys = false
     headBlocks: seq[BlockRef]
+
+  template hasRoot(state: ForkedHashedBeaconState): bool =
+    # Versions that let branches share all validator keys can have stored the
+    # keys of another branch. States from before those validators still load,
+    # and replaying the blocks from there gives the right keys
+    let res = withState(state):
+      hash_tree_root(forkyState.data) == forkyState.root
+    if not res:
+      warn "State in database has validator keys of another branch, not using it",
+        stateRoot = shortLog(state.root), slot = state.slot
+      hasWrongKeys = true
+    res
 
   # Load head -> first known BlockRef (if exists), or finalized (initial head),
   # or all summaries in case the finalized block table hasn't been written yet
@@ -1268,7 +1281,8 @@ proc loadHead(
 
     if not foundHeadState:
       foundHeadState = dag.db.getState(
-        dag.cfg, blck.root, blck.summary.slot .. slot, tmpState, noRollback)
+        dag.cfg, blck.root, blck.summary.slot .. slot, tmpState, noRollback) and
+        tmpState.hasRoot()
       slot = blck.summary.slot
 
       if not foundHeadState:
@@ -1307,7 +1321,7 @@ proc loadHead(
   var cache: StateCache
   if not foundHeadState:
     foundHeadState =
-      if dag.getStateByParent(curRef.bid, tmpState):
+      if dag.getStateByParent(curRef.bid, tmpState) and tmpState.hasRoot():
         true
       elif dag.head == nil:
         false  # DAG states not yet initialized -> updateState unavailable
@@ -1318,6 +1332,10 @@ proc loadHead(
         false
     if not foundHeadState:
       if dag.head == nil:
+        if hasWrongKeys:
+          fatal "Finalized states in database have validator keys of another branch - remove the database and sync again, for example with `trustedNodeSync`",
+            head = shortLog(head), tail = shortLog(dag.tail)
+          quit 1
         fatal "Could not load head state, database corrupt?",
           head = shortLog(head), tail = shortLog(dag.tail)
         quit 1
