@@ -213,6 +213,12 @@ AllTests-mainnet
 + Range peek test [forward]                                                                  OK
 + Single block range overlap test [forward and backward]                                     OK
 ```
+## Branches that cross the Izar fork
+```diff
++ Blocks of both, finalizing branch first                                                    OK
++ Blocks of both, other branch first                                                         OK
++ The branches differ in the attesting set, not in its dependent root                        OK
+```
 ## Builder config management [Beacon Node] [Preset: mainnet]
 ```diff
 + Configuring builder config [Beacon Node] [Preset: mainnet]                                 OK

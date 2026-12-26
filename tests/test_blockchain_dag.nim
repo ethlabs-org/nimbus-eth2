@@ -2909,3 +2909,165 @@ suite "Izar fork shuffling":
         dag.getEpochRef(dag.head, GENESIS_EPOCH, false).isOk()
     dag.addHead()
     check dag.head.slot == GENESIS_SLOT + 2
+
+suite "Branches that cross the Izar fork":
+  # Two branches that share all but a part of the last Heze epoch, and so the
+  # attester dependent root of the first Izar epoch. Only one of them finalizes
+  # the registration of a validator before the upgrade: on the other one, it is
+  # exited, and not in the attesting set.
+  setup:
+    const
+      izarEpoch = Epoch(4)
+      lateValidator = 40
+    let
+      rng = HmacDrbgContext.new()
+      cfg = block:
+        var cfg = genesisTestRuntimeConfig(ConsensusFork.Heze)
+        cfg.IZAR_FORK_EPOCH = izarEpoch
+        cfg
+      genesis = initGenesisState(cfg, 2 * SLOTS_PER_EPOCH)
+
+    block:
+      template state: untyped = genesis[].hezeData
+      # Tell the payload of genesis, that no block extends, from no payload
+      state.data.latest_execution_payload_bid.block_hash.data[0] = 1
+      state.data.latest_block_header.body_root = hash_tree_root(
+        get_initial_beacon_block(state).message.body)
+      for i in 0 ..< state.data.validators.len:
+        var registration = heze.ValidatorPQRegistration(
+          validator_index: i.uint64, target_index: i.uint64,
+          slot: if i == lateValidator: Slot(1) else: GENESIS_SLOT)
+        for b in registration.pq_data.data.mitems:
+          b = byte(i + 1)
+        check state.data.validator_pq_registrations.add registration
+      state.root = hash_tree_root(state.data)
+
+    # The blocks and votes of Izar have no signatures
+    proc makeIzarAttestation(
+        state: ForkedHashedBeaconState,
+        cache: var StateCache): izar.Attestation =
+      let committee = get_beacon_committee(
+        state, state.slot, CommitteeIndex(0), cache)
+      result = izar.Attestation(
+        aggregation_bits: gloas.AggregationBits.init(committee.len),
+        data: makeAttestationData(
+          state, state.slot, CommitteeIndex(0), state.latest_block_root),
+        signature: newSeq[XMSSSignature](committee.len))
+      result.committee_bits[0] = true
+      for i in 0 ..< committee.len:
+        result.aggregation_bits.setBit(i)
+
+    proc addIzarBlock(
+        state: var ForkedHashedBeaconState, cache: var StateCache,
+        attestations: seq[izar.Attestation]): izar.SignedBeaconBlock =
+      template data: untyped = state.izarData.data
+      var bid = izar.SignedExecutionPayloadBid(
+        message: gloas.ExecutionPayloadBid(
+          builder_index: BUILDER_INDEX_SELF_BUILD,
+          slot: data.slot,
+          parent_block_hash: data.latest_block_hash,
+          parent_block_root: state.izarData.latest_block_root,
+          prev_randao: get_randao_mix(data, data.slot.epoch)))
+      bid.message.block_hash.data[0 .. 7] = toBytesLE(data.slot.uint64)
+      let blck = makeBeaconBlockWithRewards(
+        cfg, state.izarData, cache,
+        get_beacon_proposer_index(data, cache, data.slot).get(),
+        default(VRFProof), default(GraffitiBytes), attestations,
+        default(PqBeaconBlockValidatorChanges), bid,
+        default(izar.ExecutionRequests), {skipBlsValidation}).expect("block")
+      izar.SignedBeaconBlock(
+        message: blck.blck, root: hash_tree_root(blck.blck))
+
+    proc addBlocks(
+        state: var ForkedHashedBeaconState, slots: Slice[Slot],
+        blocks: var seq[ForkedSignedBeaconBlock], attested = true) =
+      var
+        cache: StateCache
+        info = ForkedEpochInfo()
+      for slot in slots:
+        let votes =
+          if attested and slot == state.slot + 1 and
+              slot < izarEpoch.start_slot:
+            makeFullElectraAttestations(
+              state, state.latest_block_root, state.slot, cache)
+          else:
+            @[]
+        var izarVotes: seq[izar.Attestation]
+        if state.kind == ConsensusFork.Izar:
+          izarVotes.add state.makeIzarAttestation(cache)
+        process_slots(cfg, state, slot, cache, info, {}).expect("slot")
+        blocks.add(
+          if state.kind == ConsensusFork.Izar:
+            ForkedSignedBeaconBlock.init(state.addIzarBlock(cache, izarVotes))
+          else:
+            addTestBlock(
+              state, cache, electraAttestations = votes, nextSlot = false,
+              cfg = cfg, should_extend_payload = false))
+
+    let
+      # The branches split when epoch 2 is justified, and only the votes that
+      # follow justify epoch 3 and finalize epoch 2
+      splitSlot = Epoch(3).start_slot + 2
+      izarSlots = izarEpoch.start_slot .. izarEpoch.start_slot + 2
+      finalizing = assignClone(genesis[])
+    var common, finalizingBlocks, otherBlocks: seq[ForkedSignedBeaconBlock]
+    finalizing[].addBlocks(Epoch(2).start_slot .. splitSlot, common)
+    let other = assignClone(finalizing[])
+    finalizing[].addBlocks(
+      splitSlot + 1 .. izarEpoch.start_slot - 1, finalizingBlocks)
+    other[].addBlocks(
+      izarEpoch.start_slot - 1 .. izarEpoch.start_slot - 1, otherBlocks,
+      attested = false)
+    finalizing[].addBlocks(izarSlots, finalizingBlocks)
+    other[].addBlocks(izarSlots, otherBlocks)
+
+    proc openDag(db: BeaconChainDB): ChainDAGRef =
+      result = init(
+        ChainDAGRef, cfg, db, newClone(ValidatorMonitor.init(cfg)), {})
+      result.updateFlags.incl skipBlsValidation
+
+    let db = BeaconChainDB.new("", cfg, inMemory = true)
+    ChainDAGRef.preInit(db, genesis[])
+    var
+      taskpool = Taskpool.new()
+      verifier = BatchVerifier.init(rng, taskpool)
+      quarantine = Quarantine.init(cfg)
+      dag = db.openDag()
+
+    proc addBlocks(
+        dag: ChainDAGRef, blocks: openArray[ForkedSignedBeaconBlock]) =
+      for blck in blocks:
+        withBlck(blck):
+          let added = dag.addHeadBlock(
+            verifier, forkyBlck, OnBlockAdded[consensusFork](nil))
+          check added.isOk
+          if added.isErr:
+            return
+          dag.updateHead(added.get, quarantine, @[])
+
+  teardown:
+    taskpool.shutdown()
+    db.close()
+
+  test "The branches differ in the attesting set, not in its dependent root":
+    template dependent_root(state: ForkedHashedBeaconState): Eth2Digest =
+      state.izarData.dependent_root(izarEpoch - 1)
+    check:
+      finalizing[].izarData.data.finalized_checkpoint.epoch == Epoch(2)
+      other[].izarData.data.finalized_checkpoint.epoch == GENESIS_EPOCH
+      finalizing[].dependent_root == other[].dependent_root
+      ValidatorIndex(lateValidator) in get_shuffled_active_validator_indices(
+        finalizing[].izarData.data, izarEpoch)
+      ValidatorIndex(lateValidator) notin get_shuffled_active_validator_indices(
+        other[].izarData.data, izarEpoch)
+
+  for finalizingFirst in [true, false]:
+    test "Blocks of both, " &
+        (if finalizingFirst: "finalizing" else: "other") & " branch first":
+      dag.addBlocks(common)
+      if finalizingFirst:
+        dag.addBlocks(finalizingBlocks)
+        dag.addBlocks(otherBlocks)
+      else:
+        dag.addBlocks(otherBlocks)
+        dag.addBlocks(finalizingBlocks)
