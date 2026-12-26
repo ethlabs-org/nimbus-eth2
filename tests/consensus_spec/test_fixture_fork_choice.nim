@@ -624,7 +624,12 @@ proc doRunTest(
       template pa: untyped = step.pqPayloadAttestation
       let
         dag = stores.dag
-        pubkey = dag.pqValidatorKey(pa.validator_index)
+        blck = dag.getBlockRef(pa.data.beacon_block_root)
+        pubkey =
+          if blck.isSome:
+            dag.pqValidatorKey(blck.get.bid, pa.validator_index)
+          else:
+            Opt.none(XMSSPubkey)
         valid =
           pubkey.isSome and verify_payload_attestation_message_signature(
             dag.forkAtEpoch(pa.data.slot.epoch), dag.genesis_validators_root,

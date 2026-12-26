@@ -194,27 +194,6 @@ func validatorKey*(
   ## non-head branch)!
   dag.db.immutableValidators.load(index)
 
-func pqValidatorKey*(
-    dag: ChainDAGRef, index: ValidatorIndex or uint64): Opt[XMSSPubkey] =
-  ## Returns the XMSS public key of the PQ validator ``index``, as observed in
-  ## any state (see `validatorKey`).
-  if index.uint64 < dag.pqValidatorKeys.lenu64:
-    Opt.some dag.pqValidatorKeys[index.int]
-  else:
-    Opt.none(XMSSPubkey)
-
-func updatePqValidatorKeys*(
-    dag: ChainDAGRef, state: ForkedHashedBeaconState, reload = false) =
-  ## Extend the XMSS key cache with validators added since it was updated.
-  ## ``reload`` replaces the cached keys: those that the Izar upgrade assigns
-  ## depend on what the state before it has finalized, and so on the branch.
-  withState(state):
-    when consensusFork == ConsensusFork.Izar:
-      if reload:
-        dag.pqValidatorKeys.setLen(0)
-      for i in dag.pqValidatorKeys.len ..< forkyState.data.validators.len:
-        dag.pqValidatorKeys.add forkyState.data.validators.item(i).pubkey
-
 template is_merge_transition_complete*(
     stateParam: ForkedHashedBeaconState): bool =
   withState(stateParam):
@@ -531,6 +510,61 @@ func atSlot*(dag: ChainDAGRef, bid: BlockId, slot: Slot): Opt[BlockSlotId] =
     ok BlockSlotId.init(bid, slot)
   else:
     dag.getBlockIdAtSlot(slot)
+
+func pqBranchRoot(dag: ChainDAGRef, bid: BlockId): Opt[Eth2Digest] =
+  ## The `PqBranch` of `bid`, which can be the last block before Izar as well
+  if dag.finalizedHead.slot.epoch >= dag.cfg.IZAR_FORK_EPOCH:
+    return ok ZERO_HASH # All that is left descends from the finalized one
+  ok (? dag.atSlot(bid, dag.cfg.IZAR_FORK_EPOCH.start_slot - 1)).bid.root
+
+func pqValidatorKey*(
+    dag: ChainDAGRef, bid: BlockId, index: ValidatorIndex or uint64):
+    Opt[XMSSPubkey] =
+  ## Returns the XMSS public key of the PQ validator ``index`` on the branch of
+  ## ``bid``, if an `EpochRef` of Izar has been created for that branch
+  let root = ? dag.pqBranchRoot(bid)
+  for branch in dag.pqBranches:
+    if branch.root == root and index.uint64 < branch.len.uint64:
+      return ok branch.others.getOrDefault(
+        index.uint64, dag.pqValidatorKeys[index.int])
+  Opt.none(XMSSPubkey)
+
+func updatePqValidatorKeys*(
+    dag: ChainDAGRef, state: ForkedHashedBeaconState) =
+  ## Extend the XMSS key cache with the validators of `state` that its branch
+  ## didn't have when it was last updated
+  withState(state):
+    when consensusFork == ConsensusFork.Izar:
+      let root = dag.pqBranchRoot(state.latest_block_id).valueOr:
+        return
+      var idx = dag.pqBranches.findIt(it.root == root)
+      if idx < 0:
+        idx = dag.pqBranches.len
+        dag.pqBranches.add PqBranch(root: root)
+      template branch: untyped = dag.pqBranches[idx]
+      for i in branch.len ..< forkyState.data.validators.len:
+        let pubkey = forkyState.data.validators.item(i).pubkey
+        if i >= dag.pqValidatorKeys.len:
+          dag.pqValidatorKeys.add pubkey
+        elif dag.pqValidatorKeys[i] != pubkey:
+          branch.others[i.uint64] = pubkey
+      branch.len = max(branch.len, forkyState.data.validators.len)
+
+func finalizePqBranch(dag: ChainDAGRef, bid: BlockId) =
+  ## Called when `bid` is about to become the first finalized block of Izar:
+  ## drop the keys of all other branches
+  let root = dag.pqBranchRoot(bid).valueOr:
+    return
+  if root.isZero:
+    return # Has been done
+  let idx = dag.pqBranches.findIt(it.root == root)
+  if idx < 0:
+    return
+  let branch = move(dag.pqBranches[idx])
+  for i, pubkey in branch.others:
+    dag.pqValidatorKeys[i.int] = pubkey
+  dag.pqValidatorKeys.setLen(branch.len)
+  dag.pqBranches = @[PqBranch(len: branch.len)]
 
 # https://github.com/ethereum/consensus-specs/blob/v1.7.0-alpha.12/specs/gloas/fork-choice.md#modified-get_dependent_root
 func get_dependent_root*(
@@ -1525,7 +1559,6 @@ proc init*(
     withState(dag.headState):
       when consensusFork.hasSyncCommittees:
         dag.headSyncCommittees = forkyState.data.get_sync_committee_cache(cache)
-    dag.updatePqValidatorKeys(dag.headState)
 
     if dag.headState.latest_block_root == tail.root:
       # In case we started from a checkpoint with an empty slot
@@ -1769,13 +1802,9 @@ func getEpochRef*(
     let res = EpochRef.init(dag, state, cache)
     dag.putEpochRef(res)
 
-    # The first Izar block is verified before any Izar state is the head state,
-    # with the keys that the upgrade gives on top of the head
-    if dag.pqValidatorKeys.len == 0:
-      dag.updatePqValidatorKeys(state)
-    elif dag.headState.kind < ConsensusFork.Izar and
-        not dag.head.isNil and bid == dag.head.bid:
-      dag.updatePqValidatorKeys(state, reload = true)
+    # The first Izar block is verified before there is any Izar state with a
+    # block, with the keys that the upgrade gives on top of its parent
+    dag.updatePqValidatorKeys(state)
 
     res
 
@@ -3027,8 +3056,6 @@ proc updateHead*(
 
   let
     lastHeadStateRoot = dag.headState.root
-    reloadPqKeys = dag.headState.kind < ConsensusFork.Izar or
-      not lastHead.isAncestorOf(newHead)
     vanityState = dag.trackVanityState(knownValidators)
 
   # Start off by making sure we have the right state - updateState will try
@@ -3053,7 +3080,7 @@ proc updateHead*(
   withState(dag.headState):
     when consensusFork.hasSyncCommittees:
       dag.headSyncCommittees = forkyState.data.get_sync_committee_cache(cache)
-  dag.updatePqValidatorKeys(dag.headState, reload = reloadPqKeys)
+  dag.updatePqValidatorKeys(dag.headState)
 
   let
     finalized_checkpoint =
@@ -3130,6 +3157,9 @@ proc updateHead*(
       justified = shortLog(dag.headState.current_justified_checkpoint),
       finalized = shortLog(dag.headState.finalized_checkpoint)
     let oldFinalizedHead = dag.finalizedHead
+
+    if finalizedHead.slot.epoch >= dag.cfg.IZAR_FORK_EPOCH:
+      dag.finalizePqBranch(finalizedHead.blck.bid)
 
     # Update `dag.db.finalizedBlocks` with all newly finalized blocks (those
     # newer than the previous finalized head)
@@ -3342,14 +3372,18 @@ proc getProposer*(
 
   let proposer = epochRef.beacon_proposers[slotInEpoch]
   if proposer.isSome():
-    let numKeys = max(
-      dag.db.immutableValidators.lenu64(), dag.pqValidatorKeys.lenu64())
-    if proposer.get().uint64 >= numKeys:
+    let hasKey =
+      if slot.epoch >= dag.cfg.IZAR_FORK_EPOCH:
+        dag.pqValidatorKey(head.bid, proposer.get()).isSome()
+      else:
+        proposer.get().uint64 < dag.db.immutableValidators.lenu64()
+    if not hasKey:
       # Sanity check - it should never happen that the key cache doesn't contain
       # a key for the selected proposer - that would mean that we somehow
       # created validators in the state without updating the cache!
       warn "Proposer key not found",
-        keys = numKeys, proposer = proposer.get()
+        keys = dag.db.immutableValidators.lenu64(),
+        pqKeys = dag.pqValidatorKeys.lenu64(), proposer = proposer.get()
       return Opt.none(ValidatorIndex)
 
   proposer

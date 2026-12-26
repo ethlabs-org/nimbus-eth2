@@ -757,7 +757,8 @@ proc verifyEnvelope(
 
   let builderKey =
     if bid.builder_index == BUILDER_INDEX_SELF_BUILD:
-      dag.pqValidatorKey(signedBlock.message.proposer_index).valueOr:
+      dag.pqValidatorKey(
+          signedBlock.toBlockId, signedBlock.message.proposer_index).valueOr:
         return false
     else:
       withState(dag.headState):

@@ -2810,13 +2810,9 @@ suite "Izar fork shuffling":
         dag.headState.kind == ConsensusFork.Heze
         upgraded[].kind == ConsensusFork.Izar
         proposer.isSome()
-        dag.pqValidatorKey(proposer.get()).isSome()
+        dag.pqValidatorKey(dag.head.bid, proposer.get()).isSome()
         dag.pqValidatorKeys ==
           upgraded[].izarData.data.validators.asSeq.mapIt(it.pubkey)
-
-      # The keys follow the head until the fork, as if this one had finalized
-      # another registration
-      dag.pqValidatorKeys[proposer.get().int].reset()
 
   test "The first Izar epoch has the shuffling of the last block before it":
     # The upgrade draws the attesting set from the state after the last Heze
@@ -3045,6 +3041,15 @@ suite "Branches that cross the Izar fork":
             return
           dag.updateHead(added.get, quarantine, @[])
 
+    proc checkKeys(
+        dag: ChainDAGRef, blck: ForkedSignedBeaconBlock,
+        state: ForkedHashedBeaconState) =
+      template validators: untyped = state.izarData.data.validators
+      for i in 0 ..< validators.len:
+        check dag.pqValidatorKey(blck.toBlockId, i.uint64) ==
+          Opt.some(validators.item(i).pubkey)
+      check dag.pqValidatorKey(blck.toBlockId, validators.lenu64).isNone
+
   teardown:
     taskpool.shutdown()
     db.close()
@@ -3071,3 +3076,45 @@ suite "Branches that cross the Izar fork":
       else:
         dag.addBlocks(otherBlocks)
         dag.addBlocks(finalizingBlocks)
+
+      # The keys are those of the branch, whichever the head is
+      check finalizing[].izarData.data.validators.item(lateValidator).pubkey !=
+        other[].izarData.data.validators.item(lateValidator).pubkey
+      for blck in finalizingBlocks[^4 .. ^1]: # The last one of Heze as well
+        dag.checkKeys(blck, finalizing[])
+      for blck in otherBlocks[^4 .. ^1]:
+        dag.checkKeys(blck, other[])
+
+  test "The keys of both branches after a restart":
+    # The first block of Izar on each branch: loading the head verifies votes
+    dag.addBlocks(common)
+    dag.addBlocks(otherBlocks[0 .. ^3])
+    dag.addBlocks(finalizingBlocks[0 .. ^3])
+    dag = BeaconChainDB.new(db.db, cfg).openDag()
+    dag.checkKeys(finalizingBlocks[^3], finalizing[])
+
+    # The others come with the duties of their branch
+    let blck = dag.getBlockRef(otherBlocks[^3].root)
+    check:
+      blck.isSome
+      dag.getEpochRef(blck.get, izarEpoch, false).isOk
+    dag.checkKeys(otherBlocks[^3], other[])
+    dag.checkKeys(finalizingBlocks[^3], finalizing[])
+
+  test "Finalizing Izar leaves the keys of one branch":
+    dag.addBlocks(common)
+    dag.addBlocks(otherBlocks)
+    dag.addBlocks(finalizingBlocks)
+    check dag.pqBranches.len == 2
+
+    var blocks: seq[ForkedSignedBeaconBlock]
+    finalizing[].addBlocks(
+      izarSlots.b + 1 .. (izarEpoch + 2).start_slot, blocks)
+    dag.addBlocks(blocks)
+    check:
+      dag.finalizedHead.slot.epoch == izarEpoch
+      dag.pqBranches.len == 1
+      dag.pqValidatorKeys ==
+        finalizing[].izarData.data.validators.asSeq.mapIt(it.pubkey)
+      dag.pqValidatorKey(dag.head.bid, uint64(lateValidator)) ==
+        Opt.some(dag.pqValidatorKeys[lateValidator])

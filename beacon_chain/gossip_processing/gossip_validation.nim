@@ -1013,7 +1013,7 @@ proc validateExecutionPayload*(
     # [Modified in Izar] XMSS signature at the envelope leaf of the block's slot
     let builderKey =
       if bid.builder_index == BUILDER_INDEX_SELF_BUILD:
-        dag.pqValidatorKey(proposerIndex).valueOr:
+        dag.pqValidatorKey(blckRef.bid, proposerIndex).valueOr:
           return dag.checkedReject("ExecutionPayload: unknown proposer")
       else:
         withState(dag.headState):
@@ -2468,7 +2468,8 @@ proc validatePqAttestation*(
 
   # [REJECT] The attestation signature is valid
   if checkSignature:
-    let pubkey = pool.dag.pqValidatorKey(validator_index).valueOr:
+    let pubkey = pool.dag.pqValidatorKey(
+        target.blck.bid, validator_index).valueOr:
       return errIgnore("SingleAttestation: cannot find validator pubkey")
     if not verify_attestation_signature(
         pool.dag.forkAtEpoch(attestation.data.target.epoch),
@@ -2522,7 +2523,7 @@ proc validatePqPayloadAttestationMessage*(
     return dag.checkedReject(
       "PayloadAttestationMessage: validator is not in the PTC")
 
-  let pubkey = dag.pqValidatorKey(vidx).valueOr:
+  let pubkey = dag.pqValidatorKey(attestedBlck.bid, vidx).valueOr:
     return dag.checkedReject("PayloadAttestationMessage: unknown validator")
   if not verify_payload_attestation_message_signature(
       dag.forkAtEpoch(data.slot.epoch), dag.genesis_validators_root, data,
@@ -2580,7 +2581,8 @@ proc validatePqProposerPreferences*(
     return dag.checkedReject(
       "ProposerPreferences: validator is not the proposer for the given slot")
 
-  let pubkey = dag.pqValidatorKey(preferences.validator_index).valueOr:
+  let pubkey = dag.pqValidatorKey(
+      dependentRef.bid, preferences.validator_index).valueOr:
     return dag.checkedReject("ProposerPreferences: invalid validator index")
   if not verify_proposer_preferences_signature(
       dag.forkAtEpoch(proposalEpoch), dag.genesis_validators_root, preferences,

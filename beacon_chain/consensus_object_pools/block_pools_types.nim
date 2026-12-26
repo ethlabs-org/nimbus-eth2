@@ -315,8 +315,20 @@ type
       ## committee messages will be rejected
 
     pqValidatorKeys*: seq[XMSSPubkey]
-      ## XMSS public keys of PQ validators, by index, as observed in any state
-      ## (PQ validators are not in the BLS `immutableValidators` cache)
+      ## XMSS public keys of PQ validators, by index, as first observed in any
+      ## state (PQ validators are not in the BLS `immutableValidators` cache)
+    pqBranches*: seq[PqBranch]
+      ## Which of these keys the branches that cross the Izar fork have
+
+  PqBranch* = object
+    ## The Izar upgrade gives an index a key that depends on the state before
+    ## it. All that descends from the same upgraded state has the same keys, up
+    ## to the number of validators.
+    root*: Eth2Digest
+      ## The last block before the upgrade, or zero once Izar is finalized
+    len*: int
+    others*: Table[uint64, XMSSPubkey]
+      ## The keys that are not those of `pqValidatorKeys`
 
   EpochKey* = object
     ## The epoch key fully determines the shuffling for proposers and

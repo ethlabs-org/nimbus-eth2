@@ -33,7 +33,7 @@ func dutyPubkey(dag: ChainDAGRef, index: ValidatorIndex): ValidatorPubKey =
 # keys.
 
 func pqAttesterDuties(
-    dag: ChainDAGRef, shufflingRef: ShufflingRef, epoch: Epoch,
+    dag: ChainDAGRef, head: BlockRef, shufflingRef: ShufflingRef, epoch: Epoch,
     indices: HashSet[ValidatorIndex]): seq[RestPqAttesterDuty] =
   ## No validator aggregates in PQ: a duty is only to attest.
   var res: seq[RestPqAttesterDuty]
@@ -45,7 +45,7 @@ func pqAttesterDuties(
       for index_in_committee, validator_index in committee:
         if validator_index notin indices:
           continue
-        let pubkey = dag.pqValidatorKey(validator_index).valueOr:
+        let pubkey = dag.pqValidatorKey(head.bid, validator_index).valueOr:
           continue
         res.add(
           RestPqAttesterDuty(
@@ -59,7 +59,7 @@ func pqAttesterDuties(
   res
 
 func pqProposerDuties(
-    dag: ChainDAGRef,
+    dag: ChainDAGRef, head: BlockRef,
     proposers: array[SLOTS_PER_EPOCH, Opt[ValidatorIndex]], epoch: Epoch):
     seq[RestPqProposerDuty] =
   var res: seq[RestPqProposerDuty]
@@ -68,7 +68,7 @@ func pqProposerDuties(
       # Slot(0) at Epoch(0) do not have a proposer.
       continue
     if bp.isSome():
-      let pubkey = dag.pqValidatorKey(bp.get()).valueOr:
+      let pubkey = dag.pqValidatorKey(head.bid, bp.get()).valueOr:
         continue
       res.add(
         RestPqProposerDuty(
@@ -78,7 +78,7 @@ func pqProposerDuties(
   res
 
 func pqPtcDuties(
-    dag: ChainDAGRef,
+    dag: ChainDAGRef, head: BlockRef,
     ptcs: array[SLOTS_PER_EPOCH, seq[ValidatorIndex]], epoch: Epoch,
     indices: HashSet[ValidatorIndex]): seq[RestPqPtcDuty] =
   var res: seq[RestPqPtcDuty]
@@ -88,7 +88,7 @@ func pqPtcDuties(
       if validator_index notin indices or
           seen.containsOrIncl(validator_index):
         continue
-      let pubkey = dag.pqValidatorKey(validator_index).valueOr:
+      let pubkey = dag.pqValidatorKey(head.bid, validator_index).valueOr:
         continue
       res.add(
         RestPqPtcDuty(
@@ -218,7 +218,7 @@ proc installValidatorApiHandlers*(router: var RestRouter, node: BeaconNode) =
         shufflingRef.attester_dependent_slot,
         shufflingRef.attester_dependent_root)
       return RestApiResponse.jsonResponseWRoot(
-        node.dag.pqAttesterDuties(shufflingRef, qepoch, indexList),
+        node.dag.pqAttesterDuties(qhead, shufflingRef, qepoch, indexList),
         shufflingRef.attester_dependent_root, optimistic)
 
     let duties =
@@ -307,7 +307,7 @@ proc installValidatorApiHandlers*(router: var RestRouter, node: BeaconNode) =
 
     if epochRef.shufflingRef.isPq:
       return RestApiResponse.jsonResponseWRoot(
-        node.dag.pqProposerDuties(epochRef.beacon_proposers, qepoch),
+        node.dag.pqProposerDuties(qhead, epochRef.beacon_proposers, qepoch),
         epochRef.proposer_dependent_root, optimistic)
 
     RestApiResponse.jsonResponseWRoot(
@@ -364,7 +364,7 @@ proc installValidatorApiHandlers*(router: var RestRouter, node: BeaconNode) =
 
     if node.dag.cfg.consensusForkAtEpoch(qepoch) >= ConsensusFork.Izar:
       return RestApiResponse.jsonResponseWRoot(
-        node.dag.pqProposerDuties(lookahead.proposers, qepoch),
+        node.dag.pqProposerDuties(qhead, lookahead.proposers, qepoch),
         lookahead.dependent_root, optimistic)
 
     RestApiResponse.jsonResponseWRoot(
@@ -601,7 +601,7 @@ proc installValidatorApiHandlers*(router: var RestRouter, node: BeaconNode) =
 
     if node.dag.cfg.consensusForkAtEpoch(qepoch) >= ConsensusFork.Izar:
       return RestApiResponse.jsonResponseWRoot(
-        node.dag.pqPtcDuties(lookahead.ptcs, qepoch, indexList),
+        node.dag.pqPtcDuties(qhead, lookahead.ptcs, qepoch, indexList),
         lookahead.dependent_root, optimistic)
 
     RestApiResponse.jsonResponseWRoot(

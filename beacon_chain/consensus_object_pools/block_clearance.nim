@@ -89,7 +89,7 @@ proc verifyBlockProposer*(
   if (blockRoot, signature.sigKey) in recentSignatures:
     return ok()
 
-  let proposerKey = dag.pqValidatorKey(proposer).valueOr:
+  let proposerKey = dag.pqValidatorKey(parent.bid, proposer).valueOr:
     return err(("verifyBlockProposer: unknown proposer key", false))
   if not verify_block_signature(
       dag.forkAtEpoch(slot.epoch), dag.genesis_validators_root, slot,
@@ -131,12 +131,12 @@ proc addResolvedHeadBlock(
   dag.registerHead(blockRef)
   let putBlockTick = Moment.now()
 
-  # Regardless of the chain we're on, the deposits come in the same order so
-  # as soon as we import a block, we'll also update the shared public key
-  # cache
   when consensusFork == ConsensusFork.Izar:
     dag.updatePqValidatorKeys(state)
   else:
+    # Regardless of the chain we're on, the deposits come in the same order so
+    # as soon as we import a block, we'll also update the shared public key
+    # cache
     dag.updateValidatorKeys(
       state.validators, consensusFork >= ConsensusFork.Capella)
 
@@ -467,7 +467,8 @@ proc addBackfillBlock*(
           info "Invalid genesis block signature"
           return err(VerifierError.Invalid)
       elif signedBlock isnot izar.SigVerifiedSignedBeaconBlock:
-        let proposerKey = dag.pqValidatorKey(blck.proposer_index).valueOr:
+        let proposerKey = dag.pqValidatorKey(
+            dag.finalizedHead.blck.bid, blck.proposer_index).valueOr:
           fatal "Invalid proposer in backfill block - checkpoint state corrupt?",
             head = shortLog(dag.head), tail = shortLog(dag.tail)
           quit 1

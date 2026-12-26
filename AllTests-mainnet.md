@@ -217,7 +217,9 @@ AllTests-mainnet
 ```diff
 + Blocks of both, finalizing branch first                                                    OK
 + Blocks of both, other branch first                                                         OK
++ Finalizing Izar leaves the keys of one branch                                              OK
 + The branches differ in the attesting set, not in its dependent root                        OK
++ The keys of both branches after a restart                                                  OK
 ```
 ## Builder config management [Beacon Node] [Preset: mainnet]
 ```diff
