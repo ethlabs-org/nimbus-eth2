@@ -974,6 +974,21 @@ func compute_core_indices_and_update_churn(
     if not is_core[index.int] and
         state.validators.item(index).exit_epoch == FAR_FUTURE_EPOCH:
       eligible.add index
+  # Keep the entire balance bucket containing the last seat. The full rank
+  # breaks ties, and the separate staying list still includes every incumbent.
+  const bucketCount = int(MAX_EFFECTIVE_BALANCE_IZAR div EFFECTIVE_BALANCE_INCREMENT) + 1
+  var counts: array[bucketCount, int]
+  template bucket(index: ValidatorIndex): int =
+    int(state.validators.item(index).effective_balance div EFFECTIVE_BALANCE_INCREMENT.Gwei)
+  for index in eligible:
+    inc counts[bucket(index)]
+  var
+    cutoff = bucketCount
+    remaining = cfg.CORE_SIZE.int
+  while cutoff > 0 and remaining > 0:
+    dec cutoff
+    remaining -= counts[cutoff]
+  eligible.keepItIf(bucket(it) >= cutoff)
   var target = sortedByCoreRank(state, seed, eligible)
   if target.lenu64 > cfg.CORE_SIZE:
     target.setLen(cfg.CORE_SIZE)
