@@ -11,7 +11,7 @@
 import
   std/algorithm,
   ./[crypto, helpers]
-from std/sequtils import mapIt
+from std/sequtils import mapIt, toSeq
 from std/math import `^`
 from ./presets import RuntimeConfig
 export helpers
@@ -568,6 +568,15 @@ func get_beacon_proposer_index*(
         cache.beacon_proposer_indices[epoch_slot] = pi
       return res
 
+# https://github.com/ethereum/consensus-specs/blob/v1.7.3/specs/izar/beacon-chain.md#modified-get_beacon_proposer_indices
+func get_beacon_proposer_indices_from*(
+    state: izar.BeaconState, epoch: Epoch,
+    candidates: seq[ValidatorIndex]): seq[Opt[ValidatorIndex]] =
+  ## [Modified in Izar:EIP8558] Proposers are drawn from all the attesting
+  ## candidates of ``epoch``, not only the attesting set.
+  let seed = get_seed(state, epoch, DOMAIN_BEACON_PROPOSER)
+  compute_proposer_indices(state, epoch, seed, candidates).mapIt(Opt.some(it))
+
 # https://github.com/ethereum/consensus-specs/blob/v1.6.0-alpha.2/specs/fulu/beacon-chain.md#new-get_beacon_proposer_indices
 # https://github.com/ethereum/consensus-specs/blob/v1.7.0-alpha.12/specs/gloas/beacon-chain.md#modified-get_beacon_proposer_indices
 func get_beacon_proposer_indices*(
@@ -575,20 +584,13 @@ func get_beacon_proposer_indices*(
            heze.BeaconState | izar.BeaconState,
     epoch: Epoch): seq[Opt[ValidatorIndex]] =
   ## Return the proposer indices for the given `epoch`.
-  let seed = get_seed(state, epoch, DOMAIN_BEACON_PROPOSER)
-
   when state is izar.BeaconState:
-    # https://github.com/ethereum/consensus-specs/blob/v1.7.3/specs/izar/beacon-chain.md#modified-get_beacon_proposer_indices
-    # [Modified in Izar:EIP8558] Proposers are drawn from all the attesting
-    # candidates, not only the attesting set
-    var indices = newSeqOfCap[ValidatorIndex](state.validators.len)
-    for vidx in get_attesting_candidates(state, epoch):
-      indices.add vidx
-    let proposers = compute_proposer_indices(state, epoch, seed, indices)
-    proposers.mapIt(Opt.some(it))
+    get_beacon_proposer_indices_from(
+      state, epoch, toSeq(get_attesting_candidates(state, epoch)))
   elif typeof(state).kind >= ConsensusFork.Gloas:
     # [Modified in Gloas:EIP8045] Build the active-and-unslashed candidate
     # set in a single pass, avoiding a second copy of the active indices.
+    let seed = get_seed(state, epoch, DOMAIN_BEACON_PROPOSER)
     var indices = newSeqOfCap[ValidatorIndex](state.validators.len)
     for vidx in get_active_validator_indices(state, epoch):
       if not state.validators[vidx].slashed:
@@ -596,7 +598,9 @@ func get_beacon_proposer_indices*(
     let proposers = compute_proposer_indices(state, epoch, seed, indices)
     proposers.mapIt(Opt.some(it))
   else:
-    let indices = get_active_validator_indices(state, epoch)
+    let
+      seed = get_seed(state, epoch, DOMAIN_BEACON_PROPOSER)
+      indices = get_active_validator_indices(state, epoch)
     compute_proposer_indices(state, epoch, seed, indices)
 
 # https://github.com/ethereum/consensus-specs/blob/v1.6.0-alpha.0/specs/phase0/beacon-chain.md#get_beacon_proposer_index

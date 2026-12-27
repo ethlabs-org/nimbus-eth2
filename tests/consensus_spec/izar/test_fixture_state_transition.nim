@@ -154,7 +154,9 @@ proc runEpochProcessingTests() {.raises: [OSError].} =
     Result[void, cstring].ok()
 
   runEpochCases("attesting_set_update", "Attesting set update"):
-    unconditional process_attesting_set_update(cfg, state, cache)
+    let epoch = get_current_epoch(state) + MIN_SEED_LOOKAHEAD + 1
+    unconditional process_attesting_set_update(
+      cfg, state, toSeq(get_attesting_candidates(state, epoch)), cache)
   runEpochCases("builder_pending_payments", "Builder pending payments"):
     process_builder_pending_payments(cfg, state, cache)
   runEpochCases("effective_balance_updates", "Effective balance updates"):

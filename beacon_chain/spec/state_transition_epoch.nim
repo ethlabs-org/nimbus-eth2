@@ -29,6 +29,7 @@ import
   ./[beaconstate, eth2_merkleization, validator]
 
 from std/math import sum, `^`
+from std/sequtils import toSeq
 from stew/bitops2 import setBit
 from stew/staticfor import staticFor
 from ./datatypes/capella import
@@ -1525,9 +1526,10 @@ func process_pending_consolidations*(
   ok()
 
 # https://github.com/ethereum/consensus-specs/blob/v1.6.0-alpha.1/specs/fulu/beacon-chain.md#new-process_proposer_lookahead
-func process_proposer_lookahead*(
+func process_proposer_lookahead(
     state: var (fulu.BeaconState | gloas.BeaconState | heze.BeaconState | izar.BeaconState),
-    cache: var StateCache): Result[void, cstring] =
+    new_proposers: openArray[Opt[ValidatorIndex]]) =
+  ## ``new_proposers`` are those of the epoch after next.
   let
     total_slots      = state.proposer_lookahead.data.lenu64
     last_epoch_start = total_slots - SLOTS_PER_EPOCH
@@ -1536,15 +1538,16 @@ func process_proposer_lookahead*(
     mitem(state.proposer_lookahead, i) =
       mitem(state.proposer_lookahead, i + SLOTS_PER_EPOCH)
 
-  let
-    next_epoch    = get_current_epoch(state) + MIN_SEED_LOOKAHEAD + 1
-    new_proposers =
-      get_beacon_proposer_indices(state, next_epoch)
-
   for i in 0 ..< SLOTS_PER_EPOCH:
     if new_proposers[i].isSome():
       mitem(state.proposer_lookahead, last_epoch_start + i) = new_proposers[i].get.uint64
 
+func process_proposer_lookahead*(
+    state: var (fulu.BeaconState | gloas.BeaconState | heze.BeaconState | izar.BeaconState),
+    cache: var StateCache): Result[void, cstring] =
+  let next_epoch = get_current_epoch(state) + MIN_SEED_LOOKAHEAD + 1
+  process_proposer_lookahead(
+    state, get_beacon_proposer_indices(state, next_epoch))
   ok()
 
 # https://github.com/ethereum/consensus-specs/blob/v1.6.0-alpha.6/specs/gloas/beacon-chain.md#new-get_builder_payment_quorum_threshold
@@ -2113,8 +2116,13 @@ proc process_epoch*(
   ? process_historical_summaries_update(state)
   process_participation_flag_updates(state)
   # [Modified in Izar:EIP8390] Removed `process_sync_committee_updates`
-  ? process_proposer_lookahead(state, cache)
-  # [New in Izar:EIP8558]
-  process_attesting_set_update(cfg, state, cache)
+  # [New in Izar:EIP8558] The proposers, the core and the orbit of the epoch
+  # after next are drawn from the same candidates
+  let
+    next_epoch = get_current_epoch(state) + MIN_SEED_LOOKAHEAD + 1
+    candidates = toSeq(get_attesting_candidates(state, next_epoch))
+  process_proposer_lookahead(
+    state, get_beacon_proposer_indices_from(state, next_epoch, candidates))
+  process_attesting_set_update(cfg, state, candidates, cache)
   process_ptc_window(state, cache)
   ok()

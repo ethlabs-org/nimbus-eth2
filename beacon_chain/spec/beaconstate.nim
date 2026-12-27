@@ -15,7 +15,7 @@ import
   ../validator_bucket_sort
 
 from std/algorithm import binarySearch, fill, isSorted, sort
-from std/sequtils import anyIt, filterIt, keepItIf, mapIt
+from std/sequtils import anyIt, filterIt, keepItIf, mapIt, toSeq
 from ./deposit_sig_cache import verify_deposit_signature_cached
 from ./helpers import is_builder_withdrawal_credential
 from eth/common/hashes import keccak256
@@ -918,11 +918,12 @@ func compute_orbit_indices*(
 
 func makeAttestingSet(
     cfg: RuntimeConfig, state: izar.BeaconState, epoch: Epoch,
-    core: openArray[ValidatorIndex], is_core: openArray[bool]): AttestingSet =
+    core: openArray[ValidatorIndex], is_core: openArray[bool],
+    candidates: openArray[ValidatorIndex]): AttestingSet =
   ## The attesting set of ``epoch`` with ``core``, whose members
-  ## ``is_core`` marks, and an orbit drawn from the other candidates.
+  ## ``is_core`` marks, and an orbit drawn from the other ``candidates``.
   var orbit_candidates: seq[ValidatorIndex]
-  for index in get_attesting_candidates(state, epoch):
+  for index in candidates:
     if not is_core[index.int]:
       orbit_candidates.add index
   AttestingSet(
@@ -935,9 +936,11 @@ func makeAttestingSet(
 # https://github.com/ethereum/consensus-specs/blob/v1.7.3/specs/izar/beacon-chain.md#new-compute_core_indices_and_update_churn
 func compute_core_indices_and_update_churn(
     cfg: RuntimeConfig, state: var izar.BeaconState, epoch: Epoch,
+    candidates: openArray[ValidatorIndex],
     is_core: var seq[bool]): seq[ValidatorIndex] =
   ## Update ``state.core_entry_balance`` and return the core of ``epoch``,
-  ## in rank order. ``is_core`` marks its members.
+  ## in rank order. ``is_core`` marks its members, ``candidates`` are the
+  ## attesting candidates of ``epoch``.
   is_core.setLen(state.validators.len)
 
   # Core validators stay while active, slashed ones until their exit epoch
@@ -970,7 +973,7 @@ func compute_core_indices_and_update_churn(
   # The target core is the top of the core and the non-exiting candidates
   let seed = get_seed(state, epoch, DOMAIN_ORBIT)
   var eligible = core
-  for index in get_attesting_candidates(state, epoch):
+  for index in candidates:
     if not is_core[index.int] and
         state.validators.item(index).exit_epoch == FAR_FUTURE_EPOCH:
       eligible.add index
@@ -1028,13 +1031,17 @@ func compute_core_indices_and_update_churn(
 
 # https://github.com/ethereum/consensus-specs/blob/v1.7.3/specs/izar/beacon-chain.md#new-process_attesting_set_update
 func process_attesting_set_update*(
-    cfg: RuntimeConfig, state: var izar.BeaconState, cache: var StateCache) =
-  ## Fix the attesting set of the epoch after next.
+    cfg: RuntimeConfig, state: var izar.BeaconState,
+    candidates: openArray[ValidatorIndex], cache: var StateCache) =
+  ## Fix the attesting set of the epoch after next, whose attesting candidates
+  ## are ``candidates``.
   let epoch = get_current_epoch(state) + MIN_SEED_LOOKAHEAD + 1
   var is_core: seq[bool]
   let
-    core = compute_core_indices_and_update_churn(cfg, state, epoch, is_core)
-    attesting_set = makeAttestingSet(cfg, state, epoch, core, is_core)
+    core = compute_core_indices_and_update_churn(
+      cfg, state, epoch, candidates, is_core)
+    attesting_set = makeAttestingSet(
+      cfg, state, epoch, core, is_core, candidates)
   state.attesting_sets.mitem(epoch mod ATTESTING_SET_EPOCHS) = attesting_set
 
   # A shuffling of `epoch` from before its attesting set was fixed is empty
@@ -1068,7 +1075,9 @@ func initialize_attesting_sets*(
 
   for next_epoch in [epoch, epoch + 1]:
     state.attesting_sets.mitem(next_epoch mod ATTESTING_SET_EPOCHS) =
-      makeAttestingSet(cfg, state, next_epoch, upgrade_core, is_core)
+      makeAttestingSet(
+        cfg, state, next_epoch, upgrade_core, is_core,
+        toSeq(get_attesting_candidates(state, next_epoch)))
     cache.shuffled_active_validator_indices.del next_epoch
     cache.total_active_balance.del next_epoch
 
