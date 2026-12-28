@@ -253,8 +253,10 @@ suite baseDescription & "Validator PQ Registration Request " & preset():
   func applyValidatorPQRegistrationRequest(
       preState: var heze.BeaconState,
       request: heze.ValidatorPQRegistrationRequest): Result[void, cstring] =
-    process_validator_pq_registration_request(
-      preState, sortValidatorBuckets(preState.validators.asSeq)[], request)
+    let bsv = sortValidatorBuckets(preState.validators.asSeq)
+    var index = ValidatorPQRegistrationIndex.init(preState, bsv[], [request])
+    process_validator_pq_registration_request(preState, request, index, 0)
+    flush(preState, index)
     ok()
 
   for path in walkTests(OpValidatorPQRegRequestDir):

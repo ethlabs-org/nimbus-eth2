@@ -32,7 +32,11 @@ import
   kzg4844/kzg_abi, kzg4844/kzg
 
 from std/algorithm import fill, sorted
-from std/sequtils import allIt, count, foldl, filterIt, mapIt
+from std/sequtils import count, foldl, filterIt, mapIt
+from std/tables import Table, `[]=`, getOrDefault, withValue
+from ssz_serialization/types import clearCaches, resizeHashes
+from stew/assign2 import assign
+from stew/objects import toArray
 
 export extras, phase0, altair
 
@@ -1177,16 +1181,83 @@ func process_builder_exit_request*(
 
   initiate_builder_exit(cfg, state, builder_index)
 
+type ValidatorPQRegistrationIndex* = object
+  ## What the validator PQ registration requests of one payload read from the
+  ## registration list, built in one pass over it, so that a payload does not
+  ## go over the list per request:
+  ## - `found`, per request, the validator and the consolidation target it
+  ##   names (-1 if unknown), looked up once;
+  ## - `position`, the entry of each validator they name (-1 if none);
+  ## - `holders`, how many entries hold each PQ public key they register.
+  ## Entries the payload adds wait in `pending`, at positions from `base` on,
+  ## and `flush` appends them together: each append to the list would
+  ## otherwise resize its hash cache.
+  found: seq[tuple[validator, target: int]]
+  position: Table[uint64, int]
+  holders: Table[array[40, byte], int]
+  base: int
+  pending: seq[heze.ValidatorPQRegistration]
+
+func pqPubkey(pq_data: heze.Bytes80): array[40, byte] =
+  toArray(40, pq_data.data.toOpenArray(0, 39))
+
+func isConsolidation(request: heze.ValidatorPQRegistrationRequest): bool =
+  const zeroPrefix = default(array[32, byte])
+  request.pq_data.data.toOpenArray(0, 31) == zeroPrefix
+
+func targetPubkey(request: heze.ValidatorPQRegistrationRequest): ValidatorPubKey =
+  ValidatorPubKey(blob: toArray(
+    RawPubKeySize, request.pq_data.data.toOpenArray(32, 79)))
+
+func init*(
+    T: type ValidatorPQRegistrationIndex, state: heze.BeaconState,
+    bucketSortedValidators: BucketSortedValidators,
+    requests: openArray[heze.ValidatorPQRegistrationRequest]): T =
+  result.base = state.validator_pq_registrations.len
+  result.found.setLen(requests.len)
+  for j, request in requests:
+    result.found[j] = (-1, -1)
+    let validator_index = findValidatorIndex(
+        state.validators.asSeq, bucketSortedValidators,
+        request.validator_pubkey).valueOr:
+      continue
+    result.found[j].validator = validator_index.int
+    result.position[validator_index.uint64] = -1
+    if not request.isConsolidation:
+      result.holders[pqPubkey(request.pq_data)] = 0
+    else:
+      let target_index = findValidatorIndex(
+          state.validators.asSeq, bucketSortedValidators,
+          request.targetPubkey).valueOr:
+        continue
+      result.found[j].target = target_index.int
+      result.position[target_index.uint64] = -1
+  if requests.len == 0:
+    return
+  for i, registration in state.validator_pq_registrations.asSeq:
+    result.position.withValue(registration.validator_index, p):
+      if p[] < 0:
+        p[] = i
+    result.holders.withValue(pqPubkey(registration.pq_data), n):
+      inc n[]
+
+template registrationAt(
+    state: heze.BeaconState, index: ValidatorPQRegistrationIndex,
+    i: int): heze.ValidatorPQRegistration =
+  if i < index.base: state.validator_pq_registrations.item(i)
+  else: index.pending[i - index.base]
+
 # https://github.com/ethereum/consensus-specs/blob/v1.7.3/specs/heze/beacon-chain.md#new-process_validator_pq_registration_request
 func process_validator_pq_registration_request*(
     state: var heze.BeaconState,
-    bucketSortedValidators: BucketSortedValidators,
-    request: heze.ValidatorPQRegistrationRequest) =
+    request: heze.ValidatorPQRegistrationRequest,
+    index: var ValidatorPQRegistrationIndex, j: int) =
+  ## Request `j` of those `index` was built for. `flush` must follow the
+  ## payload's last request.
+  if index.found[j].validator < 0:
+    return
   let
-    validator_index = findValidatorIndex(
-        state.validators.asSeq, bucketSortedValidators,
-        request.validator_pubkey).valueOr:
-      return
+    validator_index = ValidatorIndex(index.found[j].validator)
     validator = state.validators.item(validator_index)
 
   # Verify the validator has not initiated an exit
@@ -1202,67 +1273,88 @@ func process_validator_pq_registration_request*(
       request.source_address.data:
     return
 
+  let own = index.position.getOrDefault(validator_index.uint64, -1)
+
   # A request is a consolidation if the first 32 bytes of its PQ data are zero
-  var
-    target_index = validator_index
-    pq_data = request.pq_data
-  if not request.pq_data.data.toOpenArray(0, 31).allIt(it == 0):
-    # Verify the first 40 bytes of the PQ data are not already registered
-    for registration in state.validator_pq_registrations:
-      if registration.validator_index == validator_index.uint64:
-        continue
-      if registration.pq_data.data.toOpenArray(0, 39) ==
-          request.pq_data.data.toOpenArray(0, 39):
+  let (target_index, pq_data) =
+    if not request.isConsolidation:
+      # Verify the first 40 bytes of the PQ data are not already registered
+      let key = pqPubkey(request.pq_data)
+      var others = index.holders.getOrDefault(key)
+      if own >= 0 and pqPubkey(state.registrationAt(index, own).pq_data) == key:
+        dec others
+      if others > 0:
         return
-  else:
-    # The last 48 bytes of the PQ data are the public key of the target
-    var target_pubkey: ValidatorPubKey
-    target_pubkey.blob[0 .. 47] = request.pq_data.data.toOpenArray(32, 79)
-    target_index = findValidatorIndex(
-        state.validators.asSeq, bucketSortedValidators, target_pubkey).valueOr:
-      return
-    pq_data = default(Bytes80)
 
-    # Verify the target is another validator
-    if target_index == validator_index:
-      return
+      (validator_index, request.pq_data)
+    else:
+      # The last 48 bytes of the PQ data are the public key of the target
+      if index.found[j].target < 0:
+        return
+      let target_index = ValidatorIndex(index.found[j].target)
 
-    # Verify the sweep threshold is zero
-    if request.sweep_threshold != 0:
-      return
+      # Verify the target is another validator
+      if target_index == validator_index:
+        return
 
-    # Verify the target is active and has not initiated an exit
-    let target_validator = state.validators.item(target_index)
-    if not is_active_validator(target_validator, get_current_epoch(state)):
-      return
-    if target_validator.exit_epoch != FAR_FUTURE_EPOCH:
-      return
+      # Verify the sweep threshold is zero
+      if request.sweep_threshold != 0:
+        return
 
-    # Verify the target has registered for itself
-    var target_registered = false
-    for registration in state.validator_pq_registrations:
-      if registration.validator_index == target_index.uint64 and
-          registration.target_index == registration.validator_index:
-        target_registered = true
-        break
-    if not target_registered:
-      return
+      # Verify the target is active and has not initiated an exit
+      let target_validator = state.validators.item(target_index)
+      if not is_active_validator(target_validator, get_current_epoch(state)):
+        return
+      if target_validator.exit_epoch != FAR_FUTURE_EPOCH:
+        return
+
+      # Verify the target has registered for itself
+      let target = index.position.getOrDefault(target_index.uint64, -1)
+      if target < 0:
+        return
+      let registration = state.registrationAt(index, target)
+      if registration.target_index != registration.validator_index:
+        return
+
+      (target_index, default(heze.Bytes80))
+
+  index.holders.withValue(pqPubkey(pq_data), n):
+    inc n[]
 
   # Overwrite an existing registration for the validator
-  for i in 0 ..< state.validator_pq_registrations.len:
-    if state.validator_pq_registrations.item(i).validator_index ==
-        validator_index.uint64:
-      template registration: untyped = state.validator_pq_registrations.mitem(i)
-      registration.pq_data = pq_data
-      registration.target_index = target_index.uint64
-      registration.sweep_threshold = request.sweep_threshold
-      registration.slot = state.slot
-      return
+  if own >= 0:
+    let registration =
+      if own < index.base: addr state.validator_pq_registrations.mitem(own)
+      else: addr index.pending[own - index.base]
+    index.holders.withValue(pqPubkey(registration.pq_data), n):
+      dec n[]
+    assign(registration.pq_data, pq_data)
+    registration.target_index = target_index.uint64
+    registration.sweep_threshold = request.sweep_threshold
+    registration.slot = state.slot
+    return
 
-  discard state.validator_pq_registrations.add(heze.ValidatorPQRegistration(
-    validator_index: validator_index.uint64, pq_data: pq_data,
+  index.position[validator_index.uint64] = index.base + index.pending.len
+  index.pending.add heze.ValidatorPQRegistration(
+    validator_index: validator_index.uint64,
+    pq_data: pq_data,
     target_index: target_index.uint64,
-    sweep_threshold: request.sweep_threshold, slot: state.slot))
+    sweep_threshold: request.sweep_threshold,
+    slot: state.slot)
+
+func flush*(state: var heze.BeaconState, index: var ValidatorPQRegistrationIndex) =
+  ## Append the entries the payload added, in order, and resize the hash cache
+  ## once, as `add` would do for each.
+  if index.pending.len == 0:
+    return
+  doAssert state.validator_pq_registrations.len == index.base
+  for registration in index.pending:
+    state.validator_pq_registrations.data.add registration
+  state.validator_pq_registrations.resizeHashes()
+  for i in index.base ..< state.validator_pq_registrations.len:
+    state.validator_pq_registrations.clearCaches(i.int64)
+  index.pending.setLen(0)
+  index.base = state.validator_pq_registrations.len
 
 # https://github.com/ethereum/consensus-specs/blob/v1.7.3/specs/heze/beacon-chain.md#new-process_builder_pq_registration_request
 func process_builder_pq_registration_request*(
@@ -1377,8 +1469,12 @@ proc apply_parent_execution_payload*(
 
   when requests isnot gloas.ExecutionRequests:
     # [New in Heze:EIP8483]
-    for op in requests.validator_pq_registrations:
-      process_validator_pq_registration_request(state, bsv[], op)
+    if requests.validator_pq_registrations.len > 0:
+      var pq_index = ValidatorPQRegistrationIndex.init(
+        state, bsv[], requests.validator_pq_registrations)
+      for j, op in requests.validator_pq_registrations:
+        process_validator_pq_registration_request(state, op, pq_index, j)
+      flush(state, pq_index)
     # [New in Heze:EIP8483]
     for op in requests.builder_pq_registrations:
       process_builder_pq_registration_request(state, bsb[], op)
