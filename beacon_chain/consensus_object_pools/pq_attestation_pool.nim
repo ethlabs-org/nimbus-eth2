@@ -82,32 +82,28 @@ proc getAttestationsForBlock*(
   ## made from the single attestations of the pool, within the signatures that
   ## the block's ``attester_slashings`` leave.
   ##
-  ## The single attestations are taken in order of the reward they bring
-  ## (validator.md):
-  ##
-  ## 1. only those that earn their attester a flag it does not have yet for
-  ##    the data's target epoch;
-  ## 2. those of the previous slot first, then those still timely for the
-  ##    source flag, then the rest, those with a target in the previous epoch
-  ##    first;
-  ## 3. within a slot, data with more attesters first.
-  ##
-  ## Among those of a class, the oldest slot comes first: it is the closest to
-  ## losing its flags. The signatures were verified when the single
+  ## Choose the group earning the most new rewards within both remaining
+  ## signature budgets. The signatures were verified when the single
   ## attestations were received, against the same public keys: those of
   ## ``state`` are those of the validators then, as public keys do not change.
+  type Vote = object
+    index: uint64
+    flags: set[TimelyFlag]
+    base, value: uint64
+    orbit: bool
   type Candidate = object
     data: AttestationData
     data_root: Eth2Digest
-    priority: int
-    attesters: seq[PqSingleAttestation]
-      ## Sorted by attester index
+    attesters: seq[Vote]
 
   let
     current_epoch = get_current_epoch(state)
     parent_slot = state.latest_execution_payload_bid.slot
 
   var candidates: seq[Candidate]
+  # Rank in fixed-point balance increments. The common reward factor would
+  # require scanning the entire registry just to resolve rounding ties.
+  const increment = 1024.Gwei
   for data_root, group in pool.groups:
     let
       data = group.data
@@ -138,42 +134,29 @@ proc getAttestationsForBlock*(
           state.current_epoch_participation[attester_index]
         else:
           state.previous_epoch_participation[attester_index]
-      var earns = false
+      var missing: set[TimelyFlag]
       for flag in flags:
         if not participation.has_flag(flag):
-          earns = true
-          break
-      if earns:
-        candidate.attesters.add single
-        if state.has_attesting_set(target_epoch) and
+          missing.incl flag
+      if missing != {}:
+        let
+          base = get_attester_base_reward(state, ValidatorIndex(attester_index),
+            target_epoch, increment)
+          orbit = state.has_attesting_set(target_epoch) and
             state.get_attesting_set(target_epoch).orbit.binarySearch(
-              attester_index) >= 0:
+              attester_index) >= 0
+        candidate.attesters.add Vote(index: attester_index, flags: missing,
+          base: uint64(base), orbit: orbit)
+        if orbit:
           inc stats.eligibleOrbit
         else:
           inc stats.eligibleCore
     if candidate.attesters.len == 0:
       continue
 
-    candidate.attesters.sort(proc(a, b: PqSingleAttestation): int =
-      cmp(a.attester_index, b.attester_index))
-    candidate.priority =
-      if data.slot + 1 == state.slot:
-        0
-      elif TIMELY_SOURCE_FLAG_INDEX in flags:
-        1
-      elif target_epoch < current_epoch:
-        2
-      else:
-        3
     candidates.add candidate
 
   candidates.sort(proc(a, b: Candidate): int =
-    result = cmp(a.priority, b.priority)
-    if result != 0: return
-    result = cmp(a.data.slot, b.data.slot)
-    if result != 0: return
-    result = cmp(b.attesters.len, a.attesters.len)
-    if result != 0: return
     # The same attestations each time for the same pool
     for i in 0 ..< a.data_root.data.len:
       result = cmp(a.data_root.data[i], b.data_root.data[i])
@@ -197,33 +180,73 @@ proc getAttestationsForBlock*(
     res: seq[izar.Attestation]
     signature_count = 0'u64
     orbit_signature_count = 0'u64
-  for candidate in candidates:
+    credited: Table[(Epoch, uint64), set[TimelyFlag]]
+  let candidateCount = candidates.len
+  while candidates.len > 0:
     if signature_count == signature_budget or
         res.lenu64 == MAX_ATTESTATIONS_IZAR:
       break
-    # The attesters of the lowest indices, as the spec takes them in the
-    # order received and this pool has no order of arrival, with at most
-    # `MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK` of the orbit
+    var best = -1
+    var highest = 0'u64
+    var bestCost = 1'u64
+    let
+      left = signature_budget - signature_count
+      places = MAX_ATTESTATIONS_IZAR - res.lenu64
+    # Compare reward per signature. When data are scarce, charge each
+    # group at least one place's share of the remaining signatures.
+    var available = 0'u64
+    for c in candidates:
+      available += c.attesters.lenu64
+    let floorCost =
+      if available <= left: left
+      elif candidates.lenu64 <= places: 1'u64
+      else: (left + places - 1) div places
+    for i, c in candidates.mpairs:
+      for vote in c.attesters.mitems:
+        vote.value = 0
+        for flag in vote.flags - credited.getOrDefault((c.data.target.epoch, vote.index)):
+          vote.value += vote.base * PARTICIPATION_FLAG_WEIGHTS_IZAR[flag]
+      c.attesters.sort(proc(a, b: Vote): int =
+        result = cmp(b.value, a.value)
+        if result == 0: result = cmp(a.index, b.index))
+      var
+        score = 0'u64
+        used = signature_count
+        orbitUsed = orbit_signature_count
+      for vote in c.attesters:
+        if used == signature_budget or vote.value == 0: break
+        if vote.orbit:
+          if orbitUsed == MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK: continue
+          inc orbitUsed
+        inc used
+        score += vote.value
+      let cost = max(floorCost, used - signature_count)
+      if score * bestCost > highest * cost or
+          (score * bestCost == highest * cost and score > highest):
+        highest = score
+        bestCost = cost
+        best = i
+    if best < 0: break
+    let candidate = move(candidates[best])
+    candidates.delete(best)
     let epoch = candidate.data.slot.epoch
+    let singles = pool.groups.getOrDefault(candidate.data_root).singles
     var group: seq[PqSingleAttestation]
-    for single in candidate.attesters:
-      if signature_count == signature_budget:
+    for vote in candidate.attesters:
+      if signature_count == signature_budget or vote.value == 0:
         break
-      let is_orbit =
-        state.has_attesting_set(epoch) and
-        state.get_attesting_set(epoch).orbit.binarySearch(
-          single.attester_index) >= 0
-      if is_orbit:
+      if vote.orbit:
         if orbit_signature_count == MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK:
           continue
         inc orbit_signature_count
         inc stats.selectedOrbit
       else:
         inc stats.selectedCore
-      group.add single
+      credited.mgetOrPut((epoch, vote.index), {}).incl vote.flags
+      group.add singles.getOrDefault(vote.index)
       inc signature_count
-    if group.len == 0:
-      continue
+    group.sort(proc(a, b: PqSingleAttestation): int =
+      cmp(a.attester_index, b.attester_index))
 
     # `compute_attestation_from_group`
     var
@@ -253,7 +276,7 @@ proc getAttestationsForBlock*(
 
   debug "Attestations for block",
     slot = state.slot, attestations = res.len, signatures = signature_count,
-    candidates = candidates.len
+    candidates = candidateCount
   res
 
 proc getAttestationsForBlock*(
