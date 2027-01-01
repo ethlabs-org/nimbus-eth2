@@ -424,6 +424,14 @@ proc validateDataColumnSidecar*(
 
   ok()
 
+proc isOtherVersionStored(
+    dag: ChainDAGRef, sidecar: gloas.DataColumnSidecar): bool =
+  ## If KZG is broken, a column has any number of valid versions. After the
+  ## import only the database knows which one is stored.
+  var stored: gloas.DataColumnSidecar
+  dag.db.getDataColumnSidecar(
+    sidecar.beacon_block_root, sidecar.index, stored) and stored != sidecar
+
 # https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.0/specs/gloas/p2p-interface.md#modified-data_column_sidecar_subnet_id
 proc validateDataColumnSidecar*(
     dag: ChainDAGRef,
@@ -456,7 +464,8 @@ proc validateDataColumnSidecar*(
   # sources) (MAY be queued until block is retrieved)
   # (SHOULD queue at least one sidecar per peer per subnet)
   if gloasColumnQuarantine[].hasVerifiedSidecar(
-      blockRoot, data_column_sidecar[].index):
+      blockRoot, data_column_sidecar[].index) or
+      dag.isOtherVersionStored(data_column_sidecar[]):
     return errIgnore(
       "DataColumnSidecar: already seen sidecar for this block root and index")
 
@@ -510,7 +519,8 @@ proc validateDataColumnSidecar*(
   # An unverified sidecar at the same index (queued before its block was
   # seen) does not count: this one has a valid kzg proof and supersedes it.
   if gloasColumnQuarantine[].hasVerifiedSidecar(
-      blockRoot, data_column_sidecar[].index):
+      blockRoot, data_column_sidecar[].index) or
+      dag.isOtherVersionStored(data_column_sidecar[]):
     return errIgnore(
       "DataColumnSidecar: already seen sidecar for this block root and index")
 

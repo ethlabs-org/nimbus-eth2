@@ -21,7 +21,8 @@ import
   ../beacon_chain/[beacon_clock, conf],
   ../beacon_chain/spec/[beaconstate, forks, helpers,
     peerdas_helpers, state_transition],
-  ../beacon_chain/gossip_processing/block_processor,
+  ../beacon_chain/gossip_processing/[
+    block_processor, eth2_processor, gossip_validation],
   ../beacon_chain/consensus_object_pools/[
     blockchain_dag, block_quarantine, block_clearance, column_quarantine,
     consensus_manager, envelope_quarantine
@@ -1039,6 +1040,51 @@ suite "Block processor" & preset():
             await loop.cancelAndWait()
           for node in [client, server]:
             await node.switch.stop()
+
+  asyncTest "Gloas gossip ignores a column that differs from the stored one" &
+      preset():
+    process_slots(
+      cfg, state[], start_slot(cfg.GLOAS_FORK_EPOCH),
+      cache, info, {}
+    ).expect("OK")
+
+    let
+      columnQuarantine = newClone(GloasColumnQuarantine.init(
+        cfg, supernodeMap, db.getQuarantineDB(), 12, nil))
+      processor = BlockProcessor.new(
+        false, "", "", batchVerifier, consensusManager, validatorMonitor,
+        dataColumnQuarantine, columnQuarantine, envelopeQuarantine,
+        getTimeFn
+      )
+      gossip = Eth2Processor.new(
+        false, processor, validatorMonitor, dag, attestationPool, nil, nil, nil,
+        nil, nil, nil, quarantine, dataColumnQuarantine, columnQuarantine,
+        envelopeQuarantine, rng, getTimeFn, taskpool)
+
+    withState(state[]):
+      when consensusFork == ConsensusFork.Gloas:
+        let
+          (b, columns) = addGloasBlobBlock(cfg, forkyState, cache)
+          root = b.blck.root
+          other = newClone(columns[7][])
+        other[].column[1] = columns[127][].column[1]
+        check other[] != columns[7][]
+
+        check (await processor.addBlock(
+          MsgSource.gossip, b.blck, noSidecars)).isOk
+        envelopeQuarantine[].addOrphan(dag.finalizedHead.slot, b.envelope)
+        processor.enqueueSidecars(root, columns)
+        await db.waitForPayload(root)
+        await sleepAsync(100.milliseconds)
+
+        let res = await gossip.processDataColumnSidecar(
+          MsgSource.gossip, other,
+          compute_subnet_for_data_column_sidecar(other[].index))
+        var stored: gloas.DataColumnSidecar
+        check:
+          res.isErr and res.error[0] == ValidationResult.Ignore
+          db.getDataColumnSidecar(root, ColumnIndex(7), stored)
+          stored == columns[7][]
 
   asyncTest "Gloas background rebuild stores only valid columns" & preset():
     process_slots(
