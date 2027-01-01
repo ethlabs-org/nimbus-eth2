@@ -182,6 +182,10 @@ proc loadExistingColumns[T: fulu.DataColumnSidecar | gloas.DataColumnSidecar](
     if db.getDataColumnSidecar(blockRoot, uint64(i), colData[]):
       columns.add(colData)
       colData = new T
+    when T is gloas.DataColumnSidecar:
+      # More columns could belong to two valid versions of the data
+      if columns.len == ColumnsRequiredForReconstruction:
+        break
   columns
 
 proc reconstructAndStore[
@@ -208,6 +212,15 @@ proc reconstructAndStore[
   let
     recoveredTime = Moment.now()
     rowCount = recovered.len
+
+  when T is gloas.DataColumnSidecar:
+    # A checked column has the rebuilt proofs only if the rebuilt data has the
+    # block's commitments, and then all rebuilt columns are valid. If not, store
+    # none and go on: the node still serves the columns that it has
+    for j in 0 ..< rowCount:
+      if recovered[j].proofs[columns[0][].index] != columns[0][].kzg_proofs[j]:
+        beacon_column_reconstruction_failures_total.inc()
+        return true
 
   var reconstructed = newSeqOfCap[ref T](NUMBER_OF_COLUMNS - columns.len)
   for i in 0'u64 ..< NUMBER_OF_COLUMNS.uint64:

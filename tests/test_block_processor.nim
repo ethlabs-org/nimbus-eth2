@@ -1040,6 +1040,46 @@ suite "Block processor" & preset():
           for node in [client, server]:
             await node.switch.stop()
 
+  asyncTest "Gloas background rebuild stores only valid columns" & preset():
+    process_slots(
+      cfg, state[], start_slot(cfg.GLOAS_FORK_EPOCH),
+      cache, info, {}
+    ).expect("OK")
+
+    let
+      processor = BlockProcessor.new(
+        false, "", "", batchVerifier, consensusManager, validatorMonitor,
+        dataColumnQuarantine, gloasColumnQuarantine, envelopeQuarantine,
+        getTimeFn
+      )
+      custody = newCustody(
+        cfg, dag, rng, BeaconNodeConf(lightSupernode: true))
+
+    withState(state[]):
+      when consensusFork == ConsensusFork.Gloas:
+        let
+          (b, columns) = addGloasBlobBlock(cfg, forkyState, cache)
+          root = b.blck.root
+        check (await processor.addBlock(
+          MsgSource.gossip, b.blck, noSidecars)).isOk
+
+        # The node has the first 100 columns, but the second blob's cell in one
+        # of them is wrong. The rebuild uses only the first 64.
+        for (wrong, rebuilt) in [(40, false), (70, true)]:
+          var stored = columns[0 ..< 100]
+          stored[wrong] = newClone(columns[wrong][])
+          stored[wrong][].column[1] = columns[127][].column[1]
+          check stored[wrong][] != columns[wrong][]
+          discard db.delDataColumnSidecars(ConsensusFork.Gloas, root)
+          db.putDataColumnSidecars(stored)
+          check await ColumnReconstructionBackfillerRef.new(
+            dag, custody, taskpool).step()
+          for i in 100 ..< NUMBER_OF_COLUMNS:
+            var column: gloas.DataColumnSidecar
+            check:
+              db.getDataColumnSidecar(root, ColumnIndex(i), column) == rebuilt
+              not rebuilt or column == columns[i][]
+
   asyncTest "Gloas reverse order blocks with missing parent" & preset():
     # Block N+1 arrives before block N. Block N+1 goes to
     # quarantine with MissingParent. When block N arrives and is processed,
