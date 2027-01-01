@@ -327,7 +327,10 @@ proc processSlot(
         blockHadBlobs = forkyBlck.message.body.blob_kzg_commitments.len > 0
     return if blockHadBlobs: SlotRecon.TooFew else: SlotRecon.Servable
 
-  if count < ColumnsRequiredForReconstruction:
+  if count < ColumnsRequiredForReconstruction or
+      (columnFork == ConsensusFork.Gloas and
+        self.validatorCustody.getMap().len == NUMBER_OF_COLUMNS):
+    # From Gloas on, a node with every column stores none that it rebuilt
     return SlotRecon.TooFew
 
   # On reconstruction failure `reconstructSlot` returns `Unknown`, leaving the

@@ -10,11 +10,15 @@
 
 import
   chronos,
+  json_rpc/rpcserver,
+  libp2p/[builders, peerinfo, switch],
+  libp2p/protocols/protocol,
+  libp2p/protocols/pubsub/[gossipsub, pubsub, rpc/messages],
   unittest2,
   taskpools,
   kzg4844 as kzg,
   kzg4844/kzg_abi,
-  ../beacon_chain/conf,
+  ../beacon_chain/[beacon_clock, conf],
   ../beacon_chain/spec/[beaconstate, forks, helpers,
     peerdas_helpers, state_transition],
   ../beacon_chain/gossip_processing/block_processor,
@@ -23,17 +27,32 @@ import
     consensus_manager, envelope_quarantine
   ],
   ../beacon_chain/el/el_manager,
+  ../beacon_chain/networking/[eth2_discovery, eth2_network, peer_pool],
+  ../beacon_chain/sync/[sync_dag, sync_types, validator_custody],
   ./[testblockutil, testdbutil, testutil]
 
-from std/sequtils import mapIt
+from std/importutils import privateAccess
+from std/sequtils import countIt, mapIt
 from std/strutils import rsplit
+from std/times import getTime, toUnix
 from chronos/unittest2/asynctests import asyncTest
 from ../beacon_chain/consensus_object_pools/attestation_pool import
   AttestationPool, init
-from ../beacon_chain/spec/column_map import supernodeMap
+from ../beacon_chain/beacon_node import BeaconNode
+from ../beacon_chain/consensus_object_pools/column_reconstruction_backfiller {.all.} import
+  ColumnReconstructionBackfiller, ColumnReconstructionBackfillerRef, new, step
+from ../beacon_chain/networking/eth2_network {.all.} import getPeer
+from ../beacon_chain/networking/peer_protocol {.all.} import
+  PeerSyncPeerState, setStatusV2Msg
+import ../beacon_chain/spec/column_map
 from ../beacon_chain/spec/eth2_apis/dynamic_fee_recipients import
   DynamicFeeRecipientsStore, addMapping, init
+from ../beacon_chain/sync/sync_overseer2 {.all.} import
+  lateBlockMonitoringLoop, missingEnvelopesMonitoringLoop,
+  missingSidecarsMonitoringLoop, startPeer, updatePeerStatus
 from ../beacon_chain/validators/action_tracker import ActionTracker
+from ../beacon_chain/validators/beacon_validators import
+  checkBlobDataAvailable, checkPayloadPresent
 from ../beacon_chain/validators/keystore_management import KeymanagerHost
 
 block:
@@ -58,6 +77,101 @@ func createValidKzgBlob(): kzg.KzgBlob =
 proc pruneAtFinalization(dag: ChainDAGRef) =
   if dag.needStateCachesAndForkChoicePruning():
     dag.pruneStateCachesDAG()
+
+proc addGloasBlobBlock(
+    cfg: RuntimeConfig, state: var gloas.HashedBeaconState,
+    cache: var StateCache
+): (EngineBlock[gloas.SignedBeaconBlock], gloas.DataColumnSidecars) =
+  ## A Gloas block whose bid commits to two blobs, and its 128 columns
+  var
+    blobs: seq[kzg.KzgBlob]
+    bundle: testblockutil.BlobsBundle
+  for i in 0 ..< 2:
+    var blob = createValidKzgBlob()
+    blob.bytes[1] = byte(i)
+    var proofs: seq[kzg.KzgProof]
+    kzg.computeCellsAndKzgProofs(blob).isErrOr:
+      proofs = value.proofs.mapIt(kzg.KzgProof(it))
+    doAssert proofs.len == kzg_abi.CELLS_PER_EXT_BLOB
+    bundle.commitments.add kzg.blobToKzgCommitment(blob).expect("commitment")
+    bundle.proofs.add proofs
+    bundle.blobs.add blob.bytes
+    blobs.add blob
+  let engineBlock = addTestEngineBlock(
+    cfg, ConsensusFork.Gloas, state, cache, blobs_bundle = bundle)
+  (engineBlock, assemble_data_column_sidecars(
+    engineBlock.blck, blobs, bundle.proofs, supernodeMap))
+
+proc newCustody(
+    cfg: RuntimeConfig, dag: ChainDAGRef, rng: ref HmacDrbgContext,
+    config = BeaconNodeConf(peerdasSupernode: true)
+): ValidatorCustodyRef =
+  let
+    key = getRandomNetKeys(rng).seckey
+    peerInfo =
+      try:
+        PeerInfo.new(key)
+      except LPError as exc:
+        raiseAssert exc.msg
+  ValidatorCustodyRef.init(
+    config,
+    Eth2Node(
+      cfg: cfg,
+      switch: Switch(peerInfo: peerInfo),
+      discovery: newProtocol(
+        key.asEthKey, Opt.none(IpAddress), Opt.none(Port),
+        Opt.none(Port), bindPort = Port(0), rng = rng)),
+    dag)
+
+proc newLonelyNode(cfg: RuntimeConfig, dag: ChainDAGRef): Eth2Node =
+  ## A node without a mesh, whose own topic handlers get what it publishes
+  func msgIdProvider(
+      m: messages.Message): Result[seq[byte], ValidationResult] =
+    ok(m.data)
+  try:
+    let switch = SwitchBuilder.new()
+      .withRng(newBearSslRng(HmacDrbgContext.new()))
+      .withAddresses(@[MultiAddress.init("/ip4/127.0.0.1/tcp/0").get])
+      .withNoise()
+      .withMplex(chronos.minutes(5), chronos.minutes(5))
+      .withTcpTransport()
+      .build()
+    Eth2Node(
+      cfg: cfg, switch: switch, forkDigests: dag.forkDigests,
+      pubsub: GossipSub.init(
+        switch = switch, msgIdProvider = msgIdProvider, triggerSelf = true,
+        sign = false, verifySignature = false, anonymize = true,
+        rng = switch.rng, parameters = GossipSubParams.init()))
+  except LPError as exc:
+    raiseAssert exc.msg
+
+proc serve[T](
+    node: Eth2Node, protocol: string, chunk: T, digest: ForkDigest,
+    version = "1") =
+  ## ``node`` answers each request of ``protocol`` with ``chunk``
+  proc handle(
+      conn: Connection, proto: string) {.async: (raises: [CancelledError]).} =
+    try:
+      var buf = newSeq[byte](1024)
+      while (await conn.readOnce(addr buf[0], buf.len)) > 0:
+        discard # Until the end of the request
+      await MultipleChunksResponse[T, Limit 1].init(
+        nil, conn).write(chunk, digest.data)
+    except LPStreamError:
+      discard # The requester then has no answer, and the test fails
+    await conn.close()
+  try:
+    node.switch.mount(LPProtocol.new(
+      @["/eth2/beacon_chain/req/" & protocol & "/" & version & "/ssz_snappy"],
+      handle))
+  except LPError as exc:
+    raiseAssert exc.msg
+
+proc waitForPayload(db: BeaconChainDB, root: Eth2Digest) {.async.} =
+  for _ in 0 ..< 2000:
+    if db.containsExecutionPayloadEnvelope(root):
+      return
+    await sleepAsync(5.milliseconds)
 
 suite "Block processor" & preset():
   setup:
@@ -721,6 +835,210 @@ suite "Block processor" & preset():
     check:
       FetchRecord(root: b1.root) in missing
       FetchRecord(root: b2.root) in missing
+
+  asyncTest "Gloas full custody needs all 128 columns" & preset():
+    process_slots(
+      cfg, state[], start_slot(cfg.GLOAS_FORK_EPOCH),
+      cache, info, {}
+    ).expect("OK")
+
+    let
+      columnQuarantine = newClone(GloasColumnQuarantine.init(
+        cfg, supernodeMap, db.getQuarantineDB(), 12, nil))
+      processor = BlockProcessor.new(
+        false, "", "", batchVerifier, consensusManager, validatorMonitor,
+        dataColumnQuarantine, columnQuarantine, envelopeQuarantine,
+        getTimeFn
+      )
+      node = BeaconNode(
+        dag: dag, fuluColumnQuarantine: newClone(FuluColumnQuarantine.init(
+          cfg, supernodeMap, db.getQuarantineDB(), 12, nil)))
+
+    withState(state[]):
+      when consensusFork == ConsensusFork.Gloas:
+        let
+          (b, columns) = addGloasBlobBlock(cfg, forkyState, cache)
+          root = b.blck.root
+        check (await processor.addBlock(
+          MsgSource.gossip, b.blck, noSidecars)).isOk
+        envelopeQuarantine[].addOrphan(dag.finalizedHead.slot, b.envelope)
+        let
+          blck = dag.getBlockRef(root).expect("imported block")
+          # The payload vote waits for this
+          expected = consensusManager[].expectEnvelope(root)
+        for i in 0 ..< 127:
+          processor.enqueueSidecars(root, [columns[i]])
+        await sleepAsync(500.milliseconds)
+        check:
+          not expected.finished()
+          not node.checkPayloadPresent(blck)
+          not node.checkBlobDataAvailable(blck)
+
+        processor.enqueueSidecars(root, [columns[127]])
+        check:
+          await expected.withTimeout(5.seconds)
+          node.checkPayloadPresent(blck)
+          node.checkBlobDataAvailable(blck)
+
+  asyncTest "Full custody stores no rebuilt columns from Gloas on" & preset():
+    let
+      custody = newCustody(cfg, dag, rng)
+      processor = BlockProcessor.new(
+        false, "", "", batchVerifier, consensusManager, validatorMonitor,
+        dataColumnQuarantine, gloasColumnQuarantine, envelopeQuarantine,
+        getTimeFn
+      )
+    check custody.getMap().len == NUMBER_OF_COLUMNS
+
+    # The first 64 columns of the head block are stored: how many are there after
+    # one step of the background rebuild?
+    template checkRebuild(
+        fork: static ConsensusFork, blockRoot: Eth2Digest, columns: untyped,
+        expected: int) =
+      discard db.delDataColumnSidecars(fork, blockRoot)
+      db.putDataColumnSidecars(columns[0 ..< 64])
+      check dag.head.root == blockRoot
+      discard await ColumnReconstructionBackfillerRef.new(
+        dag, custody, taskpool).step()
+      check (0 ..< NUMBER_OF_COLUMNS).countIt(
+        db.containsDataColumnSidecar(
+          fork, blockRoot, ColumnIndex(it))) == expected
+
+    process_slots(
+      cfg, state[], start_slot(cfg.FULU_FORK_EPOCH),
+      cache, info, {}
+    ).expect("OK")
+    withState(state[]):
+      when consensusFork == ConsensusFork.Fulu:
+        let blob = createValidKzgBlob()
+        var proofs: seq[kzg.KzgProof]
+        kzg.computeCellsAndKzgProofs(blob).isErrOr:
+          proofs = value.proofs.mapIt(kzg.KzgProof(it))
+        let
+          b = addTestEngineBlock(
+            cfg, ConsensusFork.Fulu, forkyState, cache,
+            blobs_bundle = testblockutil.BlobsBundle(
+              commitments: @[kzg.blobToKzgCommitment(blob).expect("ok")],
+              proofs: proofs, blobs: @[blob.bytes])).blck
+          columns = assemble_data_column_sidecars(
+            b, @[blob], proofs, supernodeMap)
+        check (await processor.addBlock(MsgSource.gossip, b, Opt.some(
+          fulu.DataColumnSidecarsForImport(untrusted: columns)))).isOk
+        checkRebuild(ConsensusFork.Fulu, b.root, columns, 128)
+
+    process_slots(
+      cfg, state[], start_slot(cfg.GLOAS_FORK_EPOCH),
+      cache, info, {}
+    ).expect("OK")
+    withState(state[]):
+      when consensusFork == ConsensusFork.Gloas:
+        let (b, columns) = addGloasBlobBlock(cfg, forkyState, cache)
+        check (await processor.addBlock(
+          MsgSource.gossip, b.blck, noSidecars)).isOk
+        checkRebuild(ConsensusFork.Gloas, b.blck.root, columns, 64)
+
+  type EnvelopeArrival = enum
+    BeforeBlock, AfterBlock, ByRequest
+
+  for arrival in EnvelopeArrival:
+    asyncTest "Gloas full custody imports with a last column by request, envelope " &
+        $arrival & preset():
+      process_slots(
+        cfg, state[], start_slot(cfg.GLOAS_FORK_EPOCH),
+        cache, info, {}
+      ).expect("OK")
+      privateAccess(PeerSyncPeerState)
+
+      let
+        columnQuarantine = newClone(GloasColumnQuarantine.init(
+          cfg, supernodeMap, db.getQuarantineDB(), 12, nil))
+        processor = BlockProcessor.new(
+          false, "", "", batchVerifier, consensusManager, validatorMonitor,
+          dataColumnQuarantine, columnQuarantine, envelopeQuarantine,
+          getTimeFn
+        )
+        client = newLonelyNode(cfg, dag)
+        server = newLonelyNode(cfg, dag)
+        overseer = SyncOverseerRef2(
+          network: client, consensusManager: consensusManager,
+          blockProcessor: processor, blockQuarantine: quarantine,
+          gloasColumnQuarantine: columnQuarantine,
+          fuluColumnQuarantine: newClone(FuluColumnQuarantine.init(
+            cfg, supernodeMap, db.getQuarantineDB(), 12, nil)),
+          gloasEnvelopeQuarantine: envelopeQuarantine,
+          pool: newPeerPool[Peer, PeerId](),
+          sdag: SyncDag.init(Peer, PeerId, cfg, dag.genesisBlockRoot))
+      client.getBeaconTime = getTimeFn
+      client.registerProtocol(
+        PeerSync, PeerSync.NetworkState.init(dag, getTimeFn))
+
+      withState(state[]):
+        when consensusFork == ConsensusFork.Gloas:
+          let
+            (b, columns) = addGloasBlobBlock(cfg, forkyState, cache)
+            bid = b.blck.toBlockId()
+            digest = dag.forkDigests[].atEpoch(bid.slot.epoch, cfg)
+          # The clock is in the slot after the block
+          overseer.beaconClock = BeaconClock.init(
+            cfg.timeParams, uint64(getTime().toUnix() - int64(
+              (bid.slot + 1).uint64 *
+                cfg.timeParams.SLOT_DURATION.seconds.uint64)) - 1
+          ).expect("valid genesis time")
+          overseer.lastSeenCheckpoint =
+            Opt.some(dag.headState.finalized_checkpoint)
+          overseer.lastSeenHead = Opt.some(bid)
+
+          server.serve("beacon_blocks_by_root", b.blck, digest, "2")
+          server.serve(
+            "execution_payload_envelopes_by_root", b.envelope, digest)
+          server.serve(
+            "data_column_sidecars_by_root", columns[127][], digest)
+          for node in [client, server]:
+            await node.switch.start()
+          await client.switch.connect(
+            server.switch.peerInfo.peerId, server.switch.peerInfo.addrs)
+
+          var loops = @[
+            overseer.missingSidecarsMonitoringLoop(),
+            overseer.missingEnvelopesMonitoringLoop(),
+            overseer.lateBlockMonitoringLoop()]
+
+          # Gossip brings all but the last column
+          if arrival == EnvelopeArrival.BeforeBlock:
+            discard quarantine[].addMissing(bid.root)
+            envelopeQuarantine[].addUntrustedOrphan(
+              dag.finalizedHead.slot, b.envelope)
+          check (await processor.addBlock(
+            MsgSource.gossip, b.blck, noSidecars)).isOk
+          if arrival == EnvelopeArrival.AfterBlock:
+            envelopeQuarantine[].addOrphan(
+              dag.finalizedHead.slot, b.envelope)
+            processor.enqueuePayload(bid.root)
+          for i in 0 ..< 127:
+            processor.enqueueSidecars(bid.root, [columns[i]])
+          await sleepAsync(100.milliseconds)
+          check not db.containsExecutionPayloadEnvelope(bid.root)
+
+          let peer = client.getPeer(server.switch.peerInfo.peerId)
+          peer.metadata = Opt.some(fulu.MetaData(
+            custody_group_count: cfg.NUMBER_OF_CUSTODY_GROUPS))
+          peer.state(PeerSync).metadataLastTime = Moment.now()
+          peer.setStatusV2Msg(
+            StatusMsgV2(headRoot: bid.root, headSlot: bid.slot))
+          peer.connectionState = ConnectionState.Connected
+          discard overseer.sdag.mgetOrPut(peer)
+          overseer.updatePeerStatus(peer)
+          loops.add overseer.startPeer(peer)
+
+          await db.waitForPayload(bid.root)
+          check:
+            db.containsExecutionPayloadEnvelope(bid.root)
+            db.containsDataColumnSidecar(
+              ConsensusFork.Gloas, bid.root, ColumnIndex(127))
+          for loop in loops:
+            await loop.cancelAndWait()
+          for node in [client, server]:
+            await node.switch.stop()
 
   asyncTest "Gloas reverse order blocks with missing parent" & preset():
     # Block N+1 arrives before block N. Block N+1 goes to

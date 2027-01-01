@@ -351,6 +351,7 @@ proc addTestEngineBlock*(
             prev_randao: get_randao_mix(state.data, get_current_epoch(state.data)),
             gas_limit: eps.executionPayload.gas_limit,
             execution_requests_root: hash_tree_root(execution_requests),
+            blob_kzg_commitments: blobs_bundle.commitments,
             value: 0.Gwei),
           signature: ValidatorSig.infinity())
       else:

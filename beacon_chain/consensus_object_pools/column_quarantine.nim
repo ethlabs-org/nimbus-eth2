@@ -119,8 +119,11 @@ func maxSidecars*(maxSidecarsPerBlock: uint64): int =
   3 * int(SLOTS_PER_EPOCH) * int(maxSidecarsPerBlock)
 
 func enoughColumns(q: SomeColumnQuarantine, count: int): bool =
-  if count >= NUMBER_OF_COLUMNS div 2:
-    return true
+  when q isnot GloasColumnQuarantine:
+    # From Gloas on, a node needs each of its columns: any half of them could
+    # belong to two valid versions of the data
+    if count >= NUMBER_OF_COLUMNS div 2:
+      return true
   if count == len(q.custodyMap):
     return true
   false

@@ -2149,12 +2149,13 @@ suite "GloasColumnQuarantine data structure test suite " & preset():
       len(bq) == 0
 
   test "put(sidecar)/put([sidecars])/hasSidecars/popSidecars/remove() [supernode] test":
+    # A full-custody node needs all 128 columns
     var bq = GloasColumnQuarantine.init(cfg, supernodeColumns, quarantine, 0, nil)
     let
       broot1 = genBlockRoot(1)
       broot2 = genBlockRoot(2)
       sidecars =
-        (0 ..< len(supernodeColumns) div 2).mapIt(newClone(
+        (0 ..< len(supernodeColumns)).mapIt(newClone(
           genGloasDataColumnSidecar(index = int(supernodeColumns[it]), slot = 1)))
       envl1 = genGloasSignedExecutionPayloadEnvelope(broot1)
       envl2 = genGloasSignedExecutionPayloadEnvelope(broot2)
@@ -2165,10 +2166,16 @@ suite "GloasColumnQuarantine data structure test suite " & preset():
       bq.hasSidecars(envl2.message.beacon_block_root) == false
       bq.popSidecars(broot2).isNone() == true
 
-    bq.put(broot1, sidecars, verified = false)
+    # Any half is not enough
+    bq.put(broot1, sidecars[0 ..< len(sidecars) div 2], verified = false)
+    check:
+      bq.hasSidecars(broot1) == false
+      bq.popSidecars(broot1).isNone() == true
+      bq.getMissingColumnsMap(broot1).len == NUMBER_OF_COLUMNS div 2
+    bq.put(broot1, sidecars[len(sidecars) div 2 .. ^1], verified = false)
 
     for index in 0 ..< len(sidecars):
-      if index notin [1, 3, 5, 7]:
+      if index notin [1, 3, 5, 127]:
         bq.put(broot2, sidecars[index], verified = false)
 
     check:
@@ -2180,22 +2187,13 @@ suite "GloasColumnQuarantine data structure test suite " & preset():
       dres.isOk()
       compareSidecars(dres.get(), sidecars) == true
 
-    bq.put(broot2, sidecars[1], verified = false)
-    check:
-      bq.hasSidecars(envl2.message.beacon_block_root) == false
-      bq.popSidecars(broot2).isNone() == true
+    for index in [1, 3, 5]:
+      bq.put(broot2, sidecars[index], verified = false)
+      check:
+        bq.hasSidecars(envl2.message.beacon_block_root) == false
+        bq.popSidecars(broot2).isNone() == true
 
-    bq.put(broot2, sidecars[3], verified = false)
-    check:
-      bq.hasSidecars(envl2.message.beacon_block_root) == false
-      bq.popSidecars(broot2).isNone() == true
-
-    bq.put(broot2, sidecars[5], verified = false)
-    check:
-      bq.hasSidecars(envl2.message.beacon_block_root) == false
-      bq.popSidecars(broot2).isNone() == true
-
-    bq.put(broot2, sidecars[7], verified = false)
+    bq.put(broot2, sidecars[127], verified = false)
     check:
       bq.hasSidecars(envl2.message.beacon_block_root) == true
 
@@ -2208,25 +2206,23 @@ suite "GloasColumnQuarantine data structure test suite " & preset():
     bq.remove(broot2)
     check len(bq) == 0
 
-  test "popSidecars tolerates partial custody at DA threshold [node]":
+  test "Any half of the columns is not enough [node with 96 columns]":
     const custodyColumns =
       (0 ..< (NUMBER_OF_COLUMNS div 2 + 32)).mapIt(it.ColumnIndex)
     var bq = GloasColumnQuarantine.init(cfg, custodyColumns, quarantine, 0, nil)
-    let broot = genBlockRoot(1)
+    let
+      broot = genBlockRoot(1)
+      sidecars = custodyColumns.mapIt(newClone(
+        genGloasDataColumnSidecar(index = int(it), slot = 1)))
+    for i in 0 ..< len(sidecars) - 1:
+      bq.put(broot, sidecars[i], verified = false)
+      check bq.popSidecars(broot).isNone()
 
-    var present: seq[ref gloas.DataColumnSidecar]
-    for i in 0 ..< (NUMBER_OF_COLUMNS div 2):
-      let sc = newClone(genGloasDataColumnSidecar(
-        index = int(custodyColumns[i]), slot = 1))
-      bq.put(broot, sc, verified = false)
-      present.add(sc)
-
-    check len(bq) == NUMBER_OF_COLUMNS div 2
+    bq.put(broot, sidecars[^1], verified = false)
     let res = bq.popSidecars(broot)
     check:
       res.isOk()
-      res.get().len == NUMBER_OF_COLUMNS div 2
-      compareSidecars(res.get(), present) == true
+      compareSidecars(res.get(), sidecars) == true
 
   test "put()/fetchMissingSidecars/remove test [node]":
     let
@@ -2365,6 +2361,13 @@ suite "GloasColumnQuarantine data structure test suite " & preset():
 
       bq.put(broot1, sidecars1[i], verified = false)
       bq.put(broot2, sidecars2[i], verified = false)
+
+    # With half of the columns a full-custody node still asks for the rest
+    check:
+      compareSidecars(
+        broot1, sidecars1.toOpenArray(len(sidecars1) div 2, len(sidecars1) - 1),
+        bq.fetchMissingSidecars(broot1)) == true
+      bq.fetchMissingSidecars(broot1, peerCustodyColumns1).indices.len == 3
 
     bq.remove(broot1)
     bq.remove(broot2)
@@ -3141,9 +3144,10 @@ suite "GloasColumnQuarantine data structure test suite " & preset():
           bq.hasSidecars(envl1.message.beacon_block_root) == false
           bq.hasSidecars(envl2.message.beacon_block_root) == false
       of "supernode":
+        # Half of the columns is not enough
         check:
-          bq.hasSidecars(envl1.message.beacon_block_root)
-          bq.hasSidecars(envl2.message.beacon_block_root)
+          bq.hasSidecars(envl1.message.beacon_block_root) == false
+          bq.hasSidecars(envl2.message.beacon_block_root) == false
 
       case cvec[0]
       of "node":
